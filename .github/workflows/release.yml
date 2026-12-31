@@ -161,7 +161,7 @@ jobs:
             archive_ext: tar.gz
           - name: macOS ARM64
             target: macos-arm64
-            runner: macos-15
+            runner: macos-26
             blood_host: macos-arm64
             blood_cpu: ""
             blood_archive_sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
