@@ -1,0 +1,309 @@
+namespace brslint
+
+pub struct FileTarget {
+    pub path: str,
+    pub is_lib: bool,
+}
+
+priv struct GitIgnoreRule {
+    pub base_rel: str,
+    pub pattern: str,
+    pub dir_only: bool,
+    pub anchored: bool,
+    pub negated: bool,
+}
+
+priv enum WalkFrame {
+    Enter { dir: str, rel: str, is_root: bool },
+    Leave { prev_rules_len: u64 },
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn join_clean_path(dir: str, name: str) -> str {
+    if dir == "" || dir == "." { return name.clone() }
+    let last = dir.byte(dir.len() - 1)
+    if is_sep(last) {
+        "$dir$name"
+    } else if dir.contains("\\") {
+        "$dir\\$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn join_rel_posix(rel: str, name: str) -> str {
+    if rel == "" { name.clone() } else { "$rel/$name" }
+}
+
+priv fn is_hard_ignored_dir(name: str) -> bool {
+    name == "target"
+        || name == ".git"
+        || name == "node_modules"
+        || name == ".hg"
+        || name == ".svn"
+        || name == ".blood"
+}
+
+priv fn is_rs_filename(name: str) -> bool {
+    name.len() > 3 && name.ends_with(".rs")
+}
+
+priv fn eq_seg_bytes(seg: [u8], lit: str) -> bool {
+    seg.len() == lit.len() && std.bytes.eq_ignore_ascii_case(seg, 0u64, seg.len(), lit)
+}
+
+/// Returns `true` when `path` appears to belong to a Rust library target rather than a binary,
+/// test, example, bench, or build script (used to gate `R009 println-in-lib`).
+priv fn is_lib_target_path(path: str) -> bool {
+    let b: [u8] = path
+    let n = b.len()
+    if n == 0 { return true }
+    let seg_start: u64 = 0
+    let last_seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || is_sep(b[i]) {
+            if i > seg_start {
+                let seg = b[seg_start..i]
+                if i < n {
+                    if eq_seg_bytes(seg, "tests")
+                        || eq_seg_bytes(seg, "examples")
+                        || eq_seg_bytes(seg, "benches")
+                        || eq_seg_bytes(seg, "bin")
+                    {
+                        return false
+                    }
+                }
+                last_seg_start = seg_start
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    let leaf = b[last_seg_start..n]
+    if eq_seg_bytes(leaf, "main.rs")
+        || eq_seg_bytes(leaf, "build.rs")
+        || eq_seg_bytes(leaf, "tests.rs")
+    {
+        return false
+    }
+    let leaf_str: view str = path[last_seg_start..n]
+    if leaf_str.ends_with("_test.rs") || leaf_str.ends_with("_tests.rs") {
+        return false
+    }
+    true
+}
+
+/// Returns `true` when `path` is a dedicated Rust test file or inside a `tests/` directory.
+priv fn is_test_target_path(path: str) -> bool {
+    let b: [u8] = path
+    let n = b.len()
+    if n == 0 { return false }
+    let seg_start: u64 = 0
+    let last_seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || is_sep(b[i]) {
+            if i > seg_start {
+                let seg = b[seg_start..i]
+                if i < n && eq_seg_bytes(seg, "tests") {
+                    return true
+                }
+                last_seg_start = seg_start
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    let leaf = b[last_seg_start..n]
+    if eq_seg_bytes(leaf, "tests.rs") {
+        return true
+    }
+    let leaf_str: view str = path[last_seg_start..n]
+    leaf_str.ends_with("_test.rs") || leaf_str.ends_with("_tests.rs")
+}
+
+/// Glob matching supporting `*` (matching any sequence including `/`) and `?`.
+priv fn glob_match_bytes(pat: [u8], text: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == text[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+priv fn parse_gitignore_into(base_rel: str, content: str, mut rules: Vec<GitIgnoreRule>) {
+    for raw_line in content.lines() {
+        let line = raw_line.trim_view()
+        if line == "" || line.starts_with("#") { continue }
+        let negated = line.starts_with("!")
+        let s: view str = if negated { line[1..line.len()] } else { line }
+        if s == "" { continue }
+        let dir_only = s.ends_with("/")
+        if dir_only {
+            s = s[0..(s.len() - 1)]
+        }
+        if s == "" { continue }
+        let anchored = s.starts_with("/")
+        if anchored {
+            s = s[1..s.len()]
+        } else if s.contains("/") {
+            anchored = true
+        }
+        if s == "" { continue }
+        let pat_str = if s.starts_with("**/") {
+            anchored = false
+            s[3..s.len()].clone()
+        } else {
+            s.to_owned()
+        }
+        if pat_str == "" { continue }
+        rules.push(GitIgnoreRule {
+            base_rel: base_rel.clone(),
+            pattern: pat_str,
+            dir_only,
+            anchored,
+            negated,
+        })
+    }
+}
+
+priv fn rule_matches_entry(r: GitIgnoreRule, rel: str, name: str, is_dir: bool) -> bool {
+    if r.dir_only && !is_dir { return false }
+    if r.anchored {
+        let sub_rel: view str = if r.base_rel == "" {
+            rel
+        } else if rel.starts_with(r.base_rel) && rel.len() > r.base_rel.len() && rel.byte(r.base_rel.len()) == '/' {
+            rel[(r.base_rel.len() + 1)..rel.len()]
+        } else {
+            return false
+        }
+        glob_match_bytes(r.pattern, sub_rel)
+    } else {
+        glob_match_bytes(r.pattern, name) || glob_match_bytes(r.pattern, rel)
+    }
+}
+
+priv fn is_gitignored(rules: [GitIgnoreRule], rel: str, name: str, is_dir: bool) -> bool {
+    let ignored = false
+    for r in rules {
+        if rule_matches_entry(r, rel, name, is_dir) {
+            ignored = !r.negated
+        }
+    }
+    ignored
+}
+
+/// Discovers Rust source files across `roots`, pruning `target/`, `.git/`, hidden directories,
+/// and `.gitignore` matches (unless `no_gitignore` is set). Returns `(targets, errors)`.
+priv fn discover_rust_files(roots: [str], no_gitignore: bool) -> (Vec<FileTarget>, Vec<str>) needs { std.sys.Fs } {
+    let effective_roots: Vec<str> = if roots.len() == 0 { ["."] } else { roots.to_vec() }
+    let out: Vec<FileTarget> = []
+    let errors: Vec<str> = []
+    let rules: Vec<GitIgnoreRule> = []
+    let stack: Vec<WalkFrame> = []
+
+    // Push roots in reverse order so LIFO pops them in user-specified order.
+    let ri = effective_roots.len()
+    while ri > 0 {
+        ri -= 1
+        let root = effective_roots[ri]
+        let st_res = try {
+            std.sys.Fs.stat(root)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                errors.push("cannot stat '$root': $kind")
+                continue
+            }
+        }
+        if st_res.kind is .Dir {
+            stack.push(WalkFrame.Enter { dir: root.clone(), rel: "", is_root: true })
+        } else if st_res.kind is .File {
+            out.push(FileTarget { path: root.clone(), is_lib: is_lib_target_path(root) })
+        }
+    }
+
+    while (try stack.pop()).ok() is .Some(frame) {
+        match frame {
+            WalkFrame.Leave { prev_rules_len } => {
+                rules.truncate(prev_rules_len)
+            }
+            WalkFrame.Enter { dir, rel, is_root } => {
+                let prev_rules_len = rules.len()
+                if !no_gitignore {
+                    let gi_path = join_clean_path(dir, ".gitignore")
+                    let gi_opt: Option<str> = try std.sys.Fs.read_text(gi_path)
+                    if gi_opt is .Some(gi_text) {
+                        parse_gitignore_into(rel, gi_text, mut rules)
+                    }
+                }
+                let entries = try {
+                    std.sys.Fs.list(dir)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        errors.push("cannot list '$dir': $kind")
+                        rules.truncate(prev_rules_len)
+                        continue
+                    }
+                }
+                entries.sort_unstable_by { a, b => a.name.cmp(b.name) }
+                let subdirs: Vec<(str, str)> = []
+                for ent in entries {
+                    let name = ent.name
+                    if name == "" || name == "." || name == ".." { continue }
+                    let child_rel = join_rel_posix(rel, name)
+                    let is_dir = ent.kind is .Dir
+                    if is_dir {
+                        if is_hard_ignored_dir(name) { continue }
+                        if name.starts_with(".") { continue }
+                        if !no_gitignore && is_gitignored(rules, child_rel, name, true) {
+                            continue
+                        }
+                        subdirs.push((join_clean_path(dir, name), child_rel))
+                    } else if ent.kind is .File && is_rs_filename(name) {
+                        if !no_gitignore && is_gitignored(rules, child_rel, name, false) {
+                            continue
+                        }
+                        let full = join_clean_path(dir, name)
+                        out.push(FileTarget { path: full, is_lib: is_lib_target_path(full) })
+                    } else if is_root && ent.kind is .Symlink && is_rs_filename(name) {
+                        let full = join_clean_path(dir, name)
+                        out.push(FileTarget { path: full, is_lib: is_lib_target_path(full) })
+                    }
+                }
+                if subdirs.len() > 0 {
+                    stack.push(WalkFrame.Leave { prev_rules_len })
+                    while (try subdirs.pop()).ok() is .Some((sub_dir, sub_rel)) {
+                        stack.push(WalkFrame.Enter { dir: sub_dir, rel: sub_rel, is_root: false })
+                    }
+                } else {
+                    rules.truncate(prev_rules_len)
+                }
+            }
+        }
+    }
+
+    (out, errors)
+}

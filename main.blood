@@ -1,0 +1,12 @@
+namespace brslint
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let args = cli.parse<CliArgs>(std.os.args())?
+        provide { std.tasks.PoolTasks } {
+            run_lint_pipeline(args)
+        }
+    } catch {
+        u => cli.report(u),
+    }
+}

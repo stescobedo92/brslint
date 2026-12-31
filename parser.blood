@@ -1,0 +1,1482 @@
+namespace brslint
+
+pub const MAX_PARSE_DEPTH: u64 = 128u64
+
+@derive(Copy)
+priv struct ScopeAttrs {
+    pub in_test: bool,
+    pub repr_c: bool,
+    pub allow_mask: u32,
+    pub deny_mask: u32,
+    pub has_safety: bool,
+}
+
+priv fn empty_scope_attrs() -> ScopeAttrs {
+    ScopeAttrs {
+        in_test: false,
+        repr_c: false,
+        allow_mask: 0u32,
+        deny_mask: 0u32,
+        has_safety: false,
+    }
+}
+
+priv fn skip_balanced(ts: TokenStream, pos: u64, open_kind: u8, close_kind: u8) -> u64 {
+    let n = tok_len_count(ts)
+    if pos >= n || tok_kind(ts, pos) != open_kind { return pos }
+    let depth: u64 = 1
+    let p = pos + 1
+    while p < n && depth > 0 {
+        let k = tok_kind(ts, p)
+        if k == open_kind {
+            depth += 1
+        } else if k == close_kind {
+            depth -= 1
+        }
+        p += 1
+    }
+    p
+}
+
+priv fn is_lint_attr_verb(tok: [u8]) -> u8 {
+    if bytes_eq_ascii_ci(tok, "allow") || bytes_eq_ascii_ci(tok, "expect") { return 1u8 }
+    if bytes_eq_ascii_ci(tok, "warn") || bytes_eq_ascii_ci(tok, "deny") || bytes_eq_ascii_ci(tok, "forbid") { return 2u8 }
+    0u8
+}
+
+priv fn parse_lint_list(ts: TokenStream, src: [u8], open_p: u64, close_p: u64, mode: u8, mut attrs: ScopeAttrs) {
+    let p = open_p + 1
+    while p < close_p {
+        let item_start = p
+        let paren_d: u64 = 0
+        while p < close_p {
+            let k = tok_kind(ts, p)
+            if k == TK_LPAREN { paren_d += 1 }
+            else if k == TK_RPAREN && paren_d > 0 { paren_d -= 1 }
+            else if k == TK_COMMA && paren_d == 0 { break }
+            p += 1
+        }
+        let item_end = p
+        if item_end > item_start {
+            let mask_hit: u32 = 0u32
+            if item_end - item_start == 1 {
+                let raw = tok_bytes(ts, src, item_start)
+                if bytes_eq_ascii_ci(raw, "warnings") {
+                    mask_hit = ALL_RULES_MASK
+                } else if resolve_rule_id_bytes(raw) is .Some(rid) {
+                    mask_hit = rule_bit(rid)
+                }
+            } else if item_end - item_start >= 3 && tok_kind(ts, item_start + 1) == TK_COLON2 {
+                let s_off = tok_start(ts, item_start).to_u64()
+                let e_off = tok_end(ts, item_end - 1).to_u64()
+                if e_off >= s_off {
+                    let full = src[s_off..e_off]
+                    if resolve_rule_id_bytes(full) is .Some(rid) {
+                        mask_hit = rule_bit(rid)
+                    } else {
+                        let tail = tok_bytes(ts, src, item_end - 1)
+                        if resolve_rule_id_bytes(tail) is .Some(rid) {
+                            mask_hit = rule_bit(rid)
+                        }
+                    }
+                }
+            }
+            if mask_hit != 0u32 {
+                if mode == 1u8 {
+                    attrs.allow_mask = attrs.allow_mask | mask_hit
+                    attrs.deny_mask = attrs.deny_mask & (ALL_RULES_MASK ^ mask_hit)
+                } else {
+                    attrs.deny_mask = attrs.deny_mask | mask_hit
+                    attrs.allow_mask = attrs.allow_mask & (ALL_RULES_MASK ^ mask_hit)
+                }
+            }
+        }
+        if p < close_p && tok_kind(ts, p) == TK_COMMA { p += 1 }
+    }
+}
+
+priv fn scan_attr_body(ts: TokenStream, src: [u8], body_start: u64, body_end: u64, mut attrs: ScopeAttrs) {
+    if body_start >= body_end { return }
+    let first = tok_bytes(ts, src, body_start)
+    if bytes_eq_ascii_ci(first, "test") || bytes_eq_ascii_ci(first, "rstest") {
+        attrs.in_test = true
+        return
+    }
+    if body_end - body_start >= 3 && tok_kind(ts, body_end - 2) == TK_COLON2 {
+        let last = tok_bytes(ts, src, body_end - 1)
+        if bytes_eq_ascii_ci(last, "test") {
+            attrs.in_test = true
+            return
+        }
+    }
+    if body_start + 2 < body_end && tok_kind(ts, body_start + 1) == TK_LPAREN {
+        let close_p = skip_balanced(ts, body_start + 1, TK_LPAREN, TK_RPAREN) - 1
+        if bytes_eq_ascii_ci(first, "cfg") {
+            let p = body_start + 2
+            while p < close_p {
+                if tok_kind(ts, p) == TK_IDENT {
+                    let b = tok_bytes(ts, src, p)
+                    if bytes_eq_ascii_ci(b, "not") && p + 1 < close_p && tok_kind(ts, p + 1) == TK_LPAREN {
+                        p = skip_balanced(ts, p + 1, TK_LPAREN, TK_RPAREN)
+                        continue
+                    }
+                    if bytes_eq_ascii_ci(b, "test") {
+                        attrs.in_test = true
+                    }
+                }
+                p += 1
+            }
+            return
+        }
+        if bytes_eq_ascii_ci(first, "repr") {
+            let p = body_start + 2
+            while p < close_p {
+                if tok_kind(ts, p) == TK_IDENT && std.bytes.eq(tok_bytes(ts, src, p), b"C") {
+                    attrs.repr_c = true
+                }
+                p += 1
+            }
+            return
+        }
+        let verb = is_lint_attr_verb(first)
+        if verb != 0u8 {
+            parse_lint_list(ts, src, body_start + 1, close_p, verb, mut attrs)
+        }
+    }
+}
+
+/// Consumes consecutive outer attributes (`#[...]`). Returns new cursor position.
+priv fn consume_outer_attrs(ts: TokenStream, src: [u8], start_pos: u64, mut attrs: ScopeAttrs) -> u64 {
+    let n = tok_len_count(ts)
+    let p = start_pos
+    while p + 1 < n && tok_kind(ts, p) == TK_HASH && tok_kind(ts, p + 1) == TK_LBRACK {
+        if tok_has_safety(ts, p) { attrs.has_safety = true }
+        let after_lbrack = skip_balanced(ts, p + 1, TK_LBRACK, TK_RBRACK)
+        let body_end = if after_lbrack > p + 2 { after_lbrack - 1 } else { p + 2 }
+        scan_attr_body(ts, src, p + 2, body_end, mut attrs)
+        p = after_lbrack
+    }
+    p
+}
+
+priv fn consume_inner_attr(ts: TokenStream, src: [u8], p: u64, mut attrs: ScopeAttrs) -> u64 {
+    let n = tok_len_count(ts)
+    if p + 2 >= n || tok_kind(ts, p) != TK_HASH || tok_kind(ts, p + 1) != TK_BANG || tok_kind(ts, p + 2) != TK_LBRACK {
+        return p
+    }
+    let after_lbrack = skip_balanced(ts, p + 2, TK_LBRACK, TK_RBRACK)
+    let body_end = if after_lbrack > p + 3 { after_lbrack - 1 } else { p + 3 }
+    scan_attr_body(ts, src, p + 3, body_end, mut attrs)
+    after_lbrack
+}
+
+priv fn is_item_modifier(k: u8) -> bool {
+    k == TK_KW_PUB || k == TK_KW_ASYNC || k == TK_KW_CONST || k == TK_KW_UNSAFE || k == TK_KW_EXTERN
+}
+
+priv fn starts_item_keyword(k: u8) -> bool {
+    k == TK_KW_FN
+        || k == TK_KW_STRUCT
+        || k == TK_KW_ENUM
+        || k == TK_KW_TRAIT
+        || k == TK_KW_IMPL
+        || k == TK_KW_MOD
+        || k == TK_KW_CONST
+        || k == TK_KW_STATIC
+        || k == TK_KW_TYPE
+        || k == TK_KW_USE
+}
+
+priv fn looks_like_item(ts: TokenStream, pos: u64) -> bool {
+    let n = tok_len_count(ts)
+    let p = pos
+    if p >= n { return false }
+    let k0 = tok_kind(ts, p)
+    if starts_item_keyword(k0) {
+        if k0 == TK_KW_CONST && p + 1 < n && tok_kind(ts, p + 1) == TK_LBRACE { return false }
+        return true
+    }
+    if k0 == TK_KW_EXTERN {
+        if p + 1 < n && (tok_kind(ts, p + 1) == TK_LBRACE || (tok_kind(ts, p + 1) == TK_STRING && p + 2 < n && tok_kind(ts, p + 2) == TK_LBRACE)) {
+            return true
+        }
+    }
+    if !is_item_modifier(k0) { return false }
+    let steps: u64 = 0
+    while p < n && steps < 10 {
+        let k = tok_kind(ts, p)
+        if k == TK_KW_PUB {
+            p += 1
+            if p < n && tok_kind(ts, p) == TK_LPAREN {
+                p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN)
+            }
+            steps += 1
+            continue
+        }
+        if k == TK_KW_EXTERN {
+            p += 1
+            if p < n && tok_kind(ts, p) == TK_STRING { p += 1 }
+            steps += 1
+            continue
+        }
+        if k == TK_KW_ASYNC || k == TK_KW_UNSAFE {
+            if k == TK_KW_UNSAFE && p + 1 < n && tok_kind(ts, p + 1) == TK_LBRACE {
+                return false
+            }
+            p += 1
+            steps += 1
+            continue
+        }
+        if k == TK_KW_CONST {
+            return true
+        }
+        return starts_item_keyword(k)
+    }
+    false
+}
+
+priv fn skip_turbofish_if_any(ts: TokenStream, pos: u64) -> Option<u64> {
+    let n = tok_len_count(ts)
+    if pos + 1 >= n || tok_kind(ts, pos) != TK_COLON2 || tok_kind(ts, pos + 1) != TK_LT {
+        return .None
+    }
+    let depth: u64 = 1
+    let p = pos + 2
+    while p < n && depth > 0 && p - pos < 128 {
+        let k = tok_kind(ts, p)
+        if k == TK_LT { depth += 1 }
+        else if k == TK_GT { depth -= 1 }
+        else if k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE { return .None }
+        p += 1
+    }
+    if depth == 0 { .Some(p) } else { .None }
+}
+
+priv fn bin_op_prec(k: u8) -> u8 {
+    match k {
+        TK_EQ => 1u8
+        TK_PIPE2 => 2u8
+        TK_AMP2 => 3u8
+        TK_EQ2 | TK_NE | TK_LT | TK_LE | TK_GT | TK_GE => 4u8
+        TK_PIPE => 5u8
+        TK_AMP => 6u8
+        TK_OTHER_OP => 7u8
+        _ => 0u8
+    }
+}
+
+priv fn is_comparison_op(k: u8) -> bool {
+    k == TK_EQ2 || k == TK_NE || k == TK_LT || k == TK_LE || k == TK_GT || k == TK_GE
+}
+
+priv fn parse_block(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    open_brace: u64,
+    in_test: bool,
+    in_extern: bool,
+    is_ctrl: bool,
+    is_unsafe: bool,
+    has_safety: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u64) {
+    let n = tok_len_count(ts)
+    if open_brace >= n || tok_kind(ts, open_brace) != TK_LBRACE {
+        return (NODE_NONE, open_brace)
+    }
+    let close_brace = skip_balanced(ts, open_brace, TK_LBRACE, TK_RBRACE) - 1
+    let cur_allow = allow_mask
+    let cur_deny = deny_mask
+
+    let child_ids: Vec<u32> = []
+    let p = open_brace + 1
+    while p < close_brace {
+        if p + 2 < close_brace && tok_kind(ts, p) == TK_HASH && tok_kind(ts, p + 1) == TK_BANG && tok_kind(ts, p + 2) == TK_LBRACK {
+            let inner = empty_scope_attrs()
+            p = consume_inner_attr(ts, src, p, mut inner)
+            cur_allow = (cur_allow | inner.allow_mask) & (ALL_RULES_MASK ^ inner.deny_mask)
+            cur_deny = (cur_deny | inner.deny_mask) & (ALL_RULES_MASK ^ inner.allow_mask)
+            continue
+        }
+        if tok_kind(ts, p) == TK_SEMI {
+            p += 1
+            continue
+        }
+        let stmt_attrs = empty_scope_attrs()
+        if tok_has_safety(ts, p) { stmt_attrs.has_safety = true }
+        let after_attrs = consume_outer_attrs(ts, src, p, mut stmt_attrs)
+        if after_attrs >= close_brace { break }
+        if tok_has_safety(ts, after_attrs) { stmt_attrs.has_safety = true }
+
+        let eff_test = in_test || stmt_attrs.in_test
+        let eff_allow = (cur_allow | stmt_attrs.allow_mask) & (ALL_RULES_MASK ^ stmt_attrs.deny_mask)
+        let eff_deny = (cur_deny | stmt_attrs.deny_mask) & (ALL_RULES_MASK ^ stmt_attrs.allow_mask)
+
+        if looks_like_item(ts, after_attrs) {
+            let (item_id, next_p) = parse_item(
+                ts, src, mut a, after_attrs, close_brace,
+                stmt_attrs, eff_test, in_extern, eff_allow, eff_deny, depth + 1,
+            )
+            if item_id != NODE_NONE { child_ids.push(item_id) }
+            p = if next_p > after_attrs { next_p } else { after_attrs + 1 }
+            continue
+        }
+
+        let (stmt_id, next_p) = parse_stmt_or_expr(
+            ts, src, mut a, after_attrs, close_brace,
+            stmt_attrs.has_safety, eff_test, in_extern, eff_allow, eff_deny, depth + 1,
+        )
+        if stmt_id != NODE_NONE { child_ids.push(stmt_id) }
+        p = if next_p > after_attrs { next_p } else { after_attrs + 1 }
+    }
+
+    let (c_start, c_len) = push_children_slice(mut a, child_ids)
+    let node = make_node(NK_BLOCK, open_brace.to_u32(), close_brace.to_u32())
+    node.lhs = c_start
+    node.rhs = c_len
+    node.extra = close_brace.to_u32()
+    node.allow_mask = cur_allow
+    node.deny_mask = cur_deny
+    let flags: u16 = 0u16
+    if is_unsafe { flags = flags | NF_UNSAFE }
+    if has_safety { flags = flags | NF_HAS_SAFETY }
+    if in_test { flags = flags | NF_IN_TEST }
+    if is_ctrl { flags = flags | NF_CTRL_BLOCK }
+    if close_brace == open_brace + 1 && !tok_has_comment_before(ts, close_brace) {
+        flags = flags | NF_EMPTY_NO_COMMENT
+    }
+    node.flags = flags
+    let id = alloc_node(mut a, node)
+    (id, close_brace + 1)
+}
+
+priv fn parse_stmt_or_expr(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    pos: u64,
+    limit: u64,
+    stmt_safety: bool,
+    in_test: bool,
+    in_extern: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u64) {
+    if pos >= limit { return (NODE_NONE, pos) }
+    if depth >= MAX_PARSE_DEPTH {
+        let p = pos
+        while p < limit && tok_kind(ts, p) != TK_SEMI && tok_kind(ts, p) != TK_RBRACE {
+            p += 1
+        }
+        if p < limit && tok_kind(ts, p) == TK_SEMI { p += 1 }
+        return (NODE_NONE, p)
+    }
+
+    let k = tok_kind(ts, pos)
+    if k == TK_KW_USE || k == TK_KW_TYPE {
+        let p = pos + 1
+        while p < limit && tok_kind(ts, p) != TK_SEMI {
+            if tok_kind(ts, p) == TK_LBRACE { p = skip_balanced(ts, p, TK_LBRACE, TK_RBRACE) }
+            else if tok_kind(ts, p) == TK_LPAREN { p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) }
+            else if tok_kind(ts, p) == TK_LBRACK { p = skip_balanced(ts, p, TK_LBRACK, TK_RBRACK) }
+            else { p += 1 }
+        }
+        if p < limit && tok_kind(ts, p) == TK_SEMI { p += 1 }
+        return (NODE_NONE, p)
+    }
+
+    if k == TK_KW_RETURN {
+        let p = pos + 1
+        if p < limit && (tok_kind(ts, p) == TK_SEMI || tok_kind(ts, p) == TK_RBRACE) {
+            let has_semi = tok_kind(ts, p) == TK_SEMI
+            let end_tok = if has_semi { p } else { pos }
+            let next_p = if has_semi { p + 1 } else { p }
+            let rn = make_node(NK_RETURN, pos.to_u32(), end_tok.to_u32())
+            rn.allow_mask = allow_mask
+            rn.deny_mask = deny_mask
+            let rf: u16 = 0u16
+            if in_test { rf = rf | NF_IN_TEST }
+            if has_semi { rf = rf | NF_HAS_SEMI }
+            rn.flags = rf
+            return (alloc_node(mut a, rn), next_p)
+        }
+        let (expr_id, after_e) = parse_expr(
+            ts, src, mut a, p, limit, stmt_safety, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        let has_semi = after_e < limit && tok_kind(ts, after_e) == TK_SEMI
+        let end_tok = if has_semi { after_e } else if after_e > pos { after_e - 1 } else { pos }
+        let next_p = if has_semi { after_e + 1 } else { after_e }
+        let rn = make_node(NK_RETURN, pos.to_u32(), end_tok.to_u32())
+        rn.lhs = expr_id
+        rn.allow_mask = allow_mask
+        rn.deny_mask = deny_mask
+        let rf: u16 = 0u16
+        if in_test { rf = rf | NF_IN_TEST }
+        if has_semi { rf = rf | NF_HAS_SEMI }
+        rn.flags = rf
+        return (alloc_node(mut a, rn), next_p)
+    }
+
+    if k == TK_KW_LET {
+        let p = pos + 1
+        while p < limit {
+            let tk = tok_kind(ts, p)
+            if tk == TK_EQ || tk == TK_SEMI { break }
+            if tk == TK_LPAREN { p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) }
+            else if tk == TK_LBRACK { p = skip_balanced(ts, p, TK_LBRACK, TK_RBRACK) }
+            else if tk == TK_LBRACE { p = skip_balanced(ts, p, TK_LBRACE, TK_RBRACE) }
+            else { p += 1 }
+        }
+        if p < limit && tok_kind(ts, p) == TK_EQ {
+            let (expr_id, after_e) = parse_expr(
+                ts, src, mut a, p + 1, limit, stmt_safety, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+            )
+            let cur = after_e
+            if cur < limit && tok_kind(ts, cur) == TK_KW_ELSE && cur + 1 < limit && tok_kind(ts, cur + 1) == TK_LBRACE {
+                let (else_blk, after_else) = parse_block(
+                    ts, src, mut a, cur + 1, in_test, in_extern, true, false, false, allow_mask, deny_mask, depth + 1,
+                )
+                let stmt = make_node(NK_EXPR_STMT, pos.to_u32(), (after_else - 1).to_u32())
+                stmt.lhs = expr_id
+                stmt.rhs = else_blk
+                stmt.allow_mask = allow_mask
+                stmt.deny_mask = deny_mask
+                if in_test { stmt.flags = NF_IN_TEST }
+                cur = after_else
+                if cur < limit && tok_kind(ts, cur) == TK_SEMI { cur += 1 }
+                return (alloc_node(mut a, stmt), cur)
+            }
+            let has_semi = cur < limit && tok_kind(ts, cur) == TK_SEMI
+            let next_p = if has_semi { cur + 1 } else { cur }
+            let stmt = make_node(NK_EXPR_STMT, pos.to_u32(), (if next_p > pos { next_p - 1 } else { pos }).to_u32())
+            stmt.lhs = expr_id
+            stmt.allow_mask = allow_mask
+            stmt.deny_mask = deny_mask
+            let sf: u16 = 0u16
+            if in_test { sf = sf | NF_IN_TEST }
+            if has_semi { sf = sf | NF_HAS_SEMI }
+            stmt.flags = sf
+            return (alloc_node(mut a, stmt), next_p)
+        }
+        if p < limit && tok_kind(ts, p) == TK_SEMI { p += 1 }
+        return (NODE_NONE, p)
+    }
+
+    let (expr_id, after_e) = parse_expr(
+        ts, src, mut a, pos, limit, stmt_safety, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+    )
+    let has_semi = after_e < limit && tok_kind(ts, after_e) == TK_SEMI
+    let next_p = if has_semi { after_e + 1 } else { after_e }
+    if expr_id == NODE_NONE {
+        return (NODE_NONE, if next_p > pos { next_p } else { pos + 1 })
+    }
+    let stmt = make_node(NK_EXPR_STMT, pos.to_u32(), (if next_p > pos { next_p - 1 } else { pos }).to_u32())
+    stmt.lhs = expr_id
+    stmt.allow_mask = allow_mask
+    stmt.deny_mask = deny_mask
+    let sf: u16 = 0u16
+    if in_test { sf = sf | NF_IN_TEST }
+    if has_semi { sf = sf | NF_HAS_SEMI }
+    stmt.flags = sf
+    (alloc_node(mut a, stmt), next_p)
+}
+
+priv fn parse_expr(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    pos: u64,
+    limit: u64,
+    stmt_safety: bool,
+    no_struct_lit: bool,
+    in_test: bool,
+    in_extern: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u64) {
+    parse_expr_prec(ts, src, mut a, pos, limit, 1u8, stmt_safety, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth)
+}
+
+priv fn parse_expr_prec(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    pos: u64,
+    limit: u64,
+    min_prec: u8,
+    stmt_safety: bool,
+    no_struct_lit: bool,
+    in_test: bool,
+    in_extern: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u64) {
+    if pos >= limit || depth >= MAX_PARSE_DEPTH {
+        return (NODE_NONE, pos)
+    }
+    let (lhs, cur) = parse_prefix_and_postfix(
+        ts, src, mut a, pos, limit, stmt_safety, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+    )
+    if lhs == NODE_NONE { return (NODE_NONE, cur) }
+
+    while cur < limit {
+        let op_k = tok_kind(ts, cur)
+        if op_k == TK_KW_AS {
+            cur += 1
+            while cur < limit {
+                let tk = tok_kind(ts, cur)
+                if tk == TK_IDENT || tk == TK_COLON2 || tk == TK_AMP || tk == TK_KW_MUT || tk == TK_OTHER_OP || tk == TK_KW_DYN {
+                    cur += 1
+                } else if tk == TK_LT {
+                    let d: u64 = 1
+                    cur += 1
+                    while cur < limit && d > 0 {
+                        if tok_kind(ts, cur) == TK_LT { d += 1 }
+                        else if tok_kind(ts, cur) == TK_GT { d -= 1 }
+                        else if tok_kind(ts, cur) == TK_SEMI || tok_kind(ts, cur) == TK_LBRACE { break }
+                        cur += 1
+                    }
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        if op_k == TK_DOT2 {
+            cur += 1
+            if cur < limit && tok_kind(ts, cur) != TK_RBRACK && tok_kind(ts, cur) != TK_RPAREN
+                && tok_kind(ts, cur) != TK_COMMA && tok_kind(ts, cur) != TK_SEMI && tok_kind(ts, cur) != TK_LBRACE
+            {
+                let (rng_rhs, rhs_end) = parse_expr_prec(
+                    ts, src, mut a, cur, limit, 2u8, false, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+                )
+                if rng_rhs != NODE_NONE {
+                    let rbin = make_node(NK_BINARY, a.nodes[lhs.to_u64()].tok_start, a.nodes[rng_rhs.to_u64()].tok_end)
+                    rbin.name_tok = (cur - 1).to_u32()
+                    rbin.lhs = lhs
+                    rbin.rhs = rng_rhs
+                    rbin.extra = TK_DOT2.to_u32()
+                    rbin.allow_mask = allow_mask
+                    rbin.deny_mask = deny_mask
+                    if in_test { rbin.flags = NF_IN_TEST }
+                    lhs = alloc_node(mut a, rbin)
+                }
+                cur = rhs_end
+            }
+            continue
+        }
+        let prec = bin_op_prec(op_k)
+        if prec == 0u8 || prec < min_prec { break }
+        let op_tok = cur
+        let next_min = prec + 1u8
+        let (rhs, after_rhs) = parse_expr_prec(
+            ts, src, mut a, cur + 1, limit, next_min, false, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        if rhs == NODE_NONE { break }
+        let start_tok = a.nodes[lhs.to_u64()].tok_start
+        let end_tok = a.nodes[rhs.to_u64()].tok_end
+        let bin = make_node(NK_BINARY, start_tok, end_tok)
+        bin.name_tok = op_tok.to_u32()
+        bin.lhs = lhs
+        bin.rhs = rhs
+        bin.extra = op_k.to_u32()
+        bin.allow_mask = allow_mask
+        bin.deny_mask = deny_mask
+        if in_test { bin.flags = NF_IN_TEST }
+        lhs = alloc_node(mut a, bin)
+        cur = after_rhs
+    }
+    (lhs, cur)
+}
+
+priv fn parse_prefix_and_postfix(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    pos: u64,
+    limit: u64,
+    stmt_safety: bool,
+    no_struct_lit: bool,
+    in_test: bool,
+    in_extern: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u64) {
+    if pos >= limit || depth >= MAX_PARSE_DEPTH { return (NODE_NONE, pos) }
+    let (expr, cur) = parse_primary(
+        ts, src, mut a, pos, limit, stmt_safety, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+    )
+    if expr == NODE_NONE { return (NODE_NONE, cur) }
+
+    while cur < limit {
+        let k = tok_kind(ts, cur)
+        if k == TK_DOT {
+            if cur + 1 < limit && (tok_kind(ts, cur + 1) == TK_IDENT || tok_kind(ts, cur + 1) == TK_NUMBER) {
+                let name_tok = cur + 1
+                let p = cur + 2
+                if skip_turbofish_if_any(ts, p) is .Some(after_tf) {
+                    p = after_tf
+                }
+                if p < limit && tok_kind(ts, p) == TK_LPAREN {
+                    let close_p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) - 1
+                    let (a_start, a_len) = parse_arg_list_into_arena(
+                        ts, src, mut a, p, close_p, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+                    )
+                    let m = make_node(NK_METHOD_CALL, a.nodes[expr.to_u64()].tok_start, close_p.to_u32())
+                    m.lhs = expr
+                    m.name_tok = name_tok.to_u32()
+                    m.rhs = a_len
+                    m.extra = cur.to_u32()
+                    m.args_start = a_start
+                    m.args_len = a_len
+                    m.allow_mask = allow_mask
+                    m.deny_mask = deny_mask
+                    m.flags = NF_IS_SIMPLE_EXPR | (if in_test { NF_IN_TEST } else { 0u16 })
+                    expr = alloc_node(mut a, m)
+                    cur = close_p + 1
+                    continue
+                }
+                let nref = a.nodes[expr.to_u64()]
+                nref.tok_end = name_tok.to_u32()
+                a.nodes.items.set(expr.to_u64(), nref)
+                cur = name_tok + 1
+                continue
+            }
+            break
+        }
+        if k == TK_LPAREN {
+            let close_p = skip_balanced(ts, cur, TK_LPAREN, TK_RPAREN) - 1
+            let (a_start, a_len) = parse_arg_list_into_arena(
+                ts, src, mut a, cur, close_p, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+            )
+            let c = make_node(NK_CALL, a.nodes[expr.to_u64()].tok_start, close_p.to_u32())
+            c.lhs = expr
+            c.rhs = a_len
+            c.extra = close_p.to_u32()
+            c.args_start = a_start
+            c.args_len = a_len
+            c.allow_mask = allow_mask
+            c.deny_mask = deny_mask
+            c.flags = NF_IS_SIMPLE_EXPR | (if in_test { NF_IN_TEST } else { 0u16 })
+            expr = alloc_node(mut a, c)
+            cur = close_p + 1
+            continue
+        }
+        if k == TK_LBRACK {
+            let close_b = skip_balanced(ts, cur, TK_LBRACK, TK_RBRACK) - 1
+            let (idx_node, _) = parse_expr(
+                ts, src, mut a, cur + 1, close_b, false, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+            )
+            let idx_pure = idx_node != NODE_NONE && node_has_flag(a.nodes[idx_node.to_u64()], NF_PURE_PLACE)
+            let nref = a.nodes[expr.to_u64()]
+            nref.tok_end = close_b.to_u32()
+            if !idx_pure {
+                nref.flags = nref.flags & (65535u16 ^ NF_PURE_PLACE)
+            }
+            if idx_node != NODE_NONE {
+                // If indexing an atom/path, attach index expression into rhs/extra? Better: emit NK_CALL/wrap or append!
+                // Wrap into NK_PAREN-style carrier only if index is non-trivial, or store in args if NK_PATH_OR_ATOM!
+                if nref.kind == NK_PATH_OR_ATOM {
+                    let prev_start = nref.args_start
+                    let prev_len = nref.args_len
+                    let new_children: Vec<u32> = Vec.with_capacity(prev_len.to_u64() + 1)
+                    for ci in 0u64..prev_len.to_u64() {
+                        new_children.push(a.children[prev_start.to_u64() + ci])
+                    }
+                    new_children.push(idx_node)
+                    let (ns, nl) = push_children_slice(mut a, new_children)
+                    nref.args_start = ns
+                    nref.args_len = nl
+                } else {
+                    let wrap = make_node(NK_EXPR_STMT, nref.tok_start, close_b.to_u32())
+                    wrap.lhs = expr
+                    wrap.rhs = idx_node
+                    wrap.allow_mask = allow_mask
+                    wrap.deny_mask = deny_mask
+                    if in_test { wrap.flags = NF_IN_TEST }
+                    a.nodes.items.set(expr.to_u64(), nref)
+                    expr = alloc_node(mut a, wrap)
+                    cur = close_b + 1
+                    continue
+                }
+            }
+            a.nodes.items.set(expr.to_u64(), nref)
+            cur = close_b + 1
+            continue
+        }
+        if k == TK_QUESTION {
+            let nref = a.nodes[expr.to_u64()]
+            nref.tok_end = cur.to_u32()
+            nref.flags = nref.flags & (65535u16 ^ NF_PURE_PLACE)
+            a.nodes.items.set(expr.to_u64(), nref)
+            cur += 1
+            continue
+        }
+        break
+    }
+    (expr, cur)
+}
+
+priv fn parse_arg_list_into_arena(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    open_p: u64,
+    close_p: u64,
+    in_test: bool,
+    in_extern: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u32) {
+    let ids: Vec<u32> = []
+    let p = open_p + 1
+    while p < close_p {
+        if tok_kind(ts, p) == TK_COMMA {
+            p += 1
+            continue
+        }
+        let arg_safety = tok_has_safety(ts, p)
+        let (arg_id, next_p) = parse_expr(
+            ts, src, mut a, p, close_p, arg_safety, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        if arg_id != NODE_NONE { ids.push(arg_id) }
+        if next_p <= p { p += 1 } else { p = next_p }
+        if p < close_p && tok_kind(ts, p) == TK_COMMA { p += 1 }
+    }
+    push_children_slice(mut a, ids)
+}
+
+priv fn make_group_node(
+    mut a: AstArena,
+    tok_start: u64,
+    tok_end: u64,
+    children: [u32],
+    in_test: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    extra_flags: u16,
+) -> u32 {
+    let (cs, cl) = push_children_slice(mut a, children)
+    let n = make_node(NK_PATH_OR_ATOM, tok_start.to_u32(), tok_end.to_u32())
+    n.args_start = cs
+    n.args_len = cl
+    n.allow_mask = allow_mask
+    n.deny_mask = deny_mask
+    n.flags = extra_flags | (if in_test { NF_IN_TEST } else { 0u16 })
+    alloc_node(mut a, n)
+}
+
+priv fn parse_primary(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    pos: u64,
+    limit: u64,
+    stmt_safety: bool,
+    no_struct_lit: bool,
+    in_test: bool,
+    in_extern: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u64) {
+    if pos >= limit || depth >= MAX_PARSE_DEPTH { return (NODE_NONE, pos) }
+    let k = tok_kind(ts, pos)
+
+    if k == TK_KW_TRUE || k == TK_KW_FALSE || k == TK_NUMBER || k == TK_STRING || k == TK_CHAR {
+        let ln = make_node(NK_LITERAL, pos.to_u32(), pos.to_u32())
+        ln.name_tok = pos.to_u32()
+        ln.extra = if k == TK_KW_TRUE { LIT_BOOL_TRUE } else if k == TK_KW_FALSE { LIT_BOOL_FALSE } else { LIT_PRIMITIVE }
+        ln.flags = NF_IS_SIMPLE_EXPR | NF_PURE_PLACE
+        return (alloc_node(mut a, ln), pos + 1)
+    }
+
+    if k == TK_BANG || k == TK_AMP || k == TK_OTHER_OP {
+        let op_tok = pos
+        let p = pos + 1
+        if k == TK_AMP && p < limit && tok_kind(ts, p) == TK_KW_MUT { p += 1 }
+        let (inner, next_p) = parse_prefix_and_postfix(
+            ts, src, mut a, p, limit, stmt_safety, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        let end_tok = if inner != NODE_NONE { a.nodes[inner.to_u64()].tok_end } else { op_tok.to_u32() }
+        let un = make_node(NK_UNARY, op_tok.to_u32(), end_tok)
+        un.name_tok = op_tok.to_u32()
+        un.lhs = inner
+        un.extra = k.to_u32()
+        un.allow_mask = allow_mask
+        un.deny_mask = deny_mask
+        let uf: u16 = 0u16
+        if in_test { uf = uf | NF_IN_TEST }
+        if k == TK_AMP { uf = uf | NF_IS_REF_EXPR }
+        un.flags = uf
+        return (alloc_node(mut a, un), if next_p > pos { next_p } else { pos + 1 })
+    }
+
+    if k == TK_LPAREN {
+        let close_p = skip_balanced(ts, pos, TK_LPAREN, TK_RPAREN) - 1
+        let elem_ids: Vec<u32> = []
+        let first_node = NODE_NONE
+        let is_ref = false
+        let has_comma = false
+        let p = pos + 1
+        while p < close_p {
+            if tok_kind(ts, p) == TK_COMMA {
+                has_comma = true
+                is_ref = false
+                p += 1
+                continue
+            }
+            let (elem, next_p) = parse_expr(
+                ts, src, mut a, p, close_p, false, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+            )
+            if elem != NODE_NONE { elem_ids.push(elem) }
+            if first_node == NODE_NONE && !has_comma {
+                first_node = elem
+                if elem != NODE_NONE && node_has_flag(a.nodes[elem.to_u64()], NF_IS_REF_EXPR) {
+                    is_ref = true
+                }
+            } else {
+                is_ref = false
+            }
+            p = if next_p > p { next_p } else { p + 1 }
+            if p < close_p && tok_kind(ts, p) == TK_COMMA {
+                has_comma = true
+                is_ref = false
+                p += 1
+            }
+        }
+        let (cs, cl) = push_children_slice(mut a, elem_ids)
+        let pn = make_node(NK_PAREN, pos.to_u32(), close_p.to_u32())
+        pn.lhs = first_node
+        pn.args_start = cs
+        pn.args_len = cl
+        pn.allow_mask = allow_mask
+        pn.deny_mask = deny_mask
+        let pf = NF_IS_SIMPLE_EXPR | (if in_test { NF_IN_TEST } else { 0u16 })
+        if is_ref && !has_comma { pf = pf | NF_IS_REF_EXPR }
+        pn.flags = pf
+        return (alloc_node(mut a, pn), close_p + 1)
+    }
+
+    if k == TK_LBRACK {
+        let close_b = skip_balanced(ts, pos, TK_LBRACK, TK_RBRACK) - 1
+        let elems: Vec<u32> = []
+        let p = pos + 1
+        while p < close_b {
+            if tok_kind(ts, p) == TK_COMMA || tok_kind(ts, p) == TK_SEMI {
+                p += 1
+                continue
+            }
+            let (el, next_p) = parse_expr(
+                ts, src, mut a, p, close_b, false, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+            )
+            if el != NODE_NONE { elems.push(el) }
+            p = if next_p > p { next_p } else { p + 1 }
+        }
+        return (make_group_node(mut a, pos, close_b, elems, in_test, allow_mask, deny_mask, NF_IS_SIMPLE_EXPR), close_b + 1)
+    }
+
+    if k == TK_LBRACE {
+        return parse_block(
+            ts, src, mut a, pos, in_test, in_extern, false, false, false, allow_mask, deny_mask, depth + 1,
+        )
+    }
+
+    if k == TK_KW_UNSAFE && pos + 1 < limit && tok_kind(ts, pos + 1) == TK_LBRACE {
+        let has_safety = stmt_safety || tok_has_safety(ts, pos)
+        let (blk_id, after_b) = parse_block(
+            ts, src, mut a, pos + 1, in_test, in_extern, false, true, has_safety, allow_mask, deny_mask, depth + 1,
+        )
+        if blk_id != NODE_NONE {
+            let bn = a.nodes[blk_id.to_u64()]
+            bn.tok_start = pos.to_u32()
+            a.nodes.items.set(blk_id.to_u64(), bn)
+        }
+        return (blk_id, after_b)
+    }
+
+    if k == TK_KW_IF {
+        let kids: Vec<u32> = []
+        let p = pos + 1
+        if p < limit && tok_kind(ts, p) == TK_KW_LET {
+            p += 1
+            while p < limit && tok_kind(ts, p) != TK_EQ {
+                if tok_kind(ts, p) == TK_LPAREN { p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) }
+                else if tok_kind(ts, p) == TK_LBRACK { p = skip_balanced(ts, p, TK_LBRACK, TK_RBRACK) }
+                else { p += 1 }
+            }
+            if p < limit && tok_kind(ts, p) == TK_EQ { p += 1 }
+        }
+        let (cond_id, cond_end) = parse_expr(
+            ts, src, mut a, p, limit, false, true, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        if cond_id != NODE_NONE { kids.push(cond_id) }
+        let cur = cond_end
+        while cur < limit && tok_kind(ts, cur) != TK_LBRACE && tok_kind(ts, cur) != TK_SEMI && tok_kind(ts, cur) != TK_RBRACE {
+            cur += 1
+        }
+        if cur < limit && tok_kind(ts, cur) == TK_LBRACE {
+            let (then_id, after_then) = parse_block(
+                ts, src, mut a, cur, in_test, in_extern, true, false, false, allow_mask, deny_mask, depth + 1,
+            )
+            if then_id != NODE_NONE { kids.push(then_id) }
+            cur = after_then
+            if cur < limit && tok_kind(ts, cur) == TK_KW_ELSE {
+                if cur + 1 < limit && tok_kind(ts, cur + 1) == TK_LBRACE {
+                    let (else_id, after_else) = parse_block(
+                        ts, src, mut a, cur + 1, in_test, in_extern, true, false, false, allow_mask, deny_mask, depth + 1,
+                    )
+                    if else_id != NODE_NONE { kids.push(else_id) }
+                    cur = after_else
+                } else if cur + 1 < limit && tok_kind(ts, cur + 1) == TK_KW_IF {
+                    let (elif_id, after_else_if) = parse_primary(
+                        ts, src, mut a, cur + 1, limit, false, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+                    )
+                    if elif_id != NODE_NONE { kids.push(elif_id) }
+                    cur = after_else_if
+                }
+            }
+        }
+        let n_end = if cur > pos { cur - 1 } else { pos }
+        return (make_group_node(mut a, pos, n_end, kids, in_test, allow_mask, deny_mask, 0u16), cur)
+    }
+
+    if k == TK_KW_LOOP && pos + 1 < limit && tok_kind(ts, pos + 1) == TK_LBRACE {
+        return parse_block(
+            ts, src, mut a, pos + 1, in_test, in_extern, true, false, false, allow_mask, deny_mask, depth + 1,
+        )
+    }
+
+    if k == TK_KW_WHILE || k == TK_KW_FOR {
+        let kids: Vec<u32> = []
+        let p = pos + 1
+        if k == TK_KW_WHILE && p < limit && tok_kind(ts, p) == TK_KW_LET {
+            p += 1
+            while p < limit && tok_kind(ts, p) != TK_EQ && tok_kind(ts, p) != TK_LBRACE {
+                if tok_kind(ts, p) == TK_LPAREN { p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) }
+                else { p += 1 }
+            }
+            if p < limit && tok_kind(ts, p) == TK_EQ { p += 1 }
+        } else if k == TK_KW_FOR {
+            while p < limit && tok_kind(ts, p) != TK_KW_IN && tok_kind(ts, p) != TK_LBRACE {
+                if tok_kind(ts, p) == TK_LPAREN { p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) }
+                else { p += 1 }
+            }
+            if p < limit && tok_kind(ts, p) == TK_KW_IN { p += 1 }
+        }
+        let (hdr_id, hdr_end) = parse_expr(
+            ts, src, mut a, p, limit, false, true, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        if hdr_id != NODE_NONE { kids.push(hdr_id) }
+        let cur = hdr_end
+        while cur < limit && tok_kind(ts, cur) != TK_LBRACE && tok_kind(ts, cur) != TK_SEMI && tok_kind(ts, cur) != TK_RBRACE {
+            cur += 1
+        }
+        if cur < limit && tok_kind(ts, cur) == TK_LBRACE {
+            let (blk_id, after_b) = parse_block(
+                ts, src, mut a, cur, in_test, in_extern, true, false, false, allow_mask, deny_mask, depth + 1,
+            )
+            if blk_id != NODE_NONE { kids.push(blk_id) }
+            cur = after_b
+        }
+        let n_end = if cur > pos { cur - 1 } else { pos }
+        return (make_group_node(mut a, pos, n_end, kids, in_test, allow_mask, deny_mask, 0u16), cur)
+    }
+
+    if k == TK_KW_MATCH {
+        let kids: Vec<u32> = []
+        let (scr_id, scr_end) = parse_expr(
+            ts, src, mut a, pos + 1, limit, false, true, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        if scr_id != NODE_NONE { kids.push(scr_id) }
+        let cur = scr_end
+        while cur < limit && tok_kind(ts, cur) != TK_LBRACE && tok_kind(ts, cur) != TK_SEMI && tok_kind(ts, cur) != TK_RBRACE {
+            cur += 1
+        }
+        if cur < limit && tok_kind(ts, cur) == TK_LBRACE {
+            let close_m = skip_balanced(ts, cur, TK_LBRACE, TK_RBRACE) - 1
+            let ap = cur + 1
+            while ap < close_m {
+                while ap < close_m && tok_kind(ts, ap) != TK_FAT_ARROW {
+                    if tok_kind(ts, ap) == TK_LPAREN { ap = skip_balanced(ts, ap, TK_LPAREN, TK_RPAREN) }
+                    else if tok_kind(ts, ap) == TK_LBRACE { ap = skip_balanced(ts, ap, TK_LBRACE, TK_RBRACE) }
+                    else if tok_kind(ts, ap) == TK_LBRACK { ap = skip_balanced(ts, ap, TK_LBRACK, TK_RBRACK) }
+                    else { ap += 1 }
+                }
+                if ap < close_m && tok_kind(ts, ap) == TK_FAT_ARROW {
+                    ap += 1
+                    let arm_safety = ap < close_m && tok_has_safety(ts, ap)
+                    let (arm_id, after_arm) = parse_expr(
+                        ts, src, mut a, ap, close_m, arm_safety, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+                    )
+                    if arm_id != NODE_NONE { kids.push(arm_id) }
+                    ap = if after_arm > ap { after_arm } else { ap + 1 }
+                    if ap < close_m && tok_kind(ts, ap) == TK_COMMA { ap += 1 }
+                }
+            }
+            cur = close_m + 1
+        }
+        let n_end = if cur > pos { cur - 1 } else { pos }
+        return (make_group_node(mut a, pos, n_end, kids, in_test, allow_mask, deny_mask, 0u16), cur)
+    }
+
+    if k == TK_PIPE || k == TK_PIPE2 || (k == TK_KW_MOVE && pos + 1 < limit && (tok_kind(ts, pos + 1) == TK_PIPE || tok_kind(ts, pos + 1) == TK_PIPE2)) {
+        let p = pos
+        if k == TK_KW_MOVE { p += 1 }
+        if tok_kind(ts, p) == TK_PIPE2 {
+            p += 1
+        } else {
+            p += 1
+            while p < limit && tok_kind(ts, p) != TK_PIPE {
+                if tok_kind(ts, p) == TK_LPAREN { p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) }
+                else { p += 1 }
+            }
+            if p < limit && tok_kind(ts, p) == TK_PIPE { p += 1 }
+        }
+        if p + 1 < limit && tok_kind(ts, p) == TK_ARROW {
+            p += 2
+            while p < limit && tok_kind(ts, p) != TK_LBRACE { p += 1 }
+        }
+        let body_safety = p < limit && tok_has_safety(ts, p)
+        let (body_id, body_end) = parse_expr(
+            ts, src, mut a, p, limit, body_safety, no_struct_lit, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+        )
+        let kids: Vec<u32> = if body_id != NODE_NONE { [body_id] } else { [] }
+        let n_end = if body_end > pos { body_end - 1 } else { pos }
+        return (make_group_node(mut a, pos, n_end, kids, in_test, allow_mask, deny_mask, 0u16), body_end)
+    }
+
+    if k == TK_IDENT || k == TK_KW_SELF || k == TK_KW_SUPER || k == TK_KW_CRATE {
+        let end_tok = pos
+        let p = pos + 1
+        while p < limit {
+            if tok_kind(ts, p) == TK_COLON2 {
+                if skip_turbofish_if_any(ts, p) is .Some(after_tf) {
+                    end_tok = after_tf - 1
+                    p = after_tf
+                    continue
+                }
+                if p + 1 < limit && (tok_kind(ts, p + 1) == TK_IDENT || tok_kind(ts, p + 1) == TK_KW_SELF || tok_kind(ts, p + 1) == TK_KW_SUPER) {
+                    end_tok = p + 1
+                    p += 2
+                    continue
+                }
+            }
+            break
+        }
+        // Macro call `path ! (...) / [...] / {...}`
+        if p + 1 < limit && tok_kind(ts, p) == TK_BANG {
+            let dk = tok_kind(ts, p + 1)
+            if dk == TK_LPAREN || dk == TK_LBRACK || dk == TK_LBRACE {
+                let close_k = if dk == TK_LPAREN { TK_RPAREN } else if dk == TK_LBRACK { TK_RBRACK } else { TK_RBRACE }
+                let after_m = skip_balanced(ts, p + 1, dk, close_k)
+                let close_m = after_m - 1
+                let inner_node = NODE_NONE
+                let arg_ids: Vec<u32> = []
+                let single_arg = false
+                if p + 2 < close_m && (dk == TK_LPAREN || dk == TK_LBRACK) {
+                    let arg_idx = 0u64
+                    let mp = p + 2
+                    while mp < close_m {
+                        if tok_kind(ts, mp) == TK_COMMA || tok_kind(ts, mp) == TK_SEMI {
+                            mp += 1
+                            continue
+                        }
+                        let (e_id, next_mp) = parse_expr(
+                            ts, src, mut a, mp, close_m, false, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+                        )
+                        if e_id != NODE_NONE { arg_ids.push(e_id) }
+                        if arg_idx == 0 { inner_node = e_id }
+                        arg_idx += 1
+                        mp = if next_mp > mp { next_mp } else { mp + 1 }
+                    }
+                    single_arg = arg_idx == 1 && inner_node != NODE_NONE
+                } else if dk == TK_LBRACE && p + 2 < close_m {
+                    let mp = p + 2
+                    while mp < close_m {
+                        let (e_id, next_mp) = parse_expr(
+                            ts, src, mut a, mp, close_m, false, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+                        )
+                        if e_id != NODE_NONE { arg_ids.push(e_id) }
+                        mp = if next_mp > mp { next_mp } else { mp + 1 }
+                    }
+                }
+                let (cs, cl) = push_children_slice(mut a, arg_ids)
+                let mn = make_node(NK_MACRO_CALL, pos.to_u32(), close_m.to_u32())
+                mn.name_tok = end_tok.to_u32()
+                mn.lhs = inner_node
+                mn.rhs = (p + 1).to_u32()
+                mn.extra = close_m.to_u32()
+                mn.args_start = cs
+                mn.args_len = cl
+                mn.allow_mask = allow_mask
+                mn.deny_mask = deny_mask
+                let mf: u16 = 0u16
+                if in_test { mf = mf | NF_IN_TEST }
+                if single_arg { mf = mf | NF_SINGLE_ARG }
+                mn.flags = mf
+                return (alloc_node(mut a, mn), after_m)
+            }
+        }
+        // Struct literal `TypeName { field: val, ... }`
+        if !no_struct_lit && p < limit && tok_kind(ts, p) == TK_LBRACE {
+            let b0_sl = src[tok_start(ts, end_tok).to_u64()]
+            if (b0_sl >= 'A' && b0_sl <= 'Z') || std.bytes.eq(tok_bytes(ts, src, end_tok), b"Self") {
+                let close_sl = skip_balanced(ts, p, TK_LBRACE, TK_RBRACE) - 1
+                let field_vals: Vec<u32> = []
+                let fp = p + 1
+                while fp < close_sl {
+                    if tok_kind(ts, fp) == TK_COMMA || tok_kind(ts, fp) == TK_COLON || tok_kind(ts, fp) == TK_DOT2 {
+                        fp += 1
+                        continue
+                    }
+                    let (fv, next_fp) = parse_expr(
+                        ts, src, mut a, fp, close_sl, false, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+                    )
+                    if fv != NODE_NONE { field_vals.push(fv) }
+                    fp = if next_fp > fp { next_fp } else { fp + 1 }
+                }
+                return (make_group_node(mut a, pos, close_sl, field_vals, in_test, allow_mask, deny_mask, 0u16), close_sl + 1)
+            }
+        }
+        let pn = make_node(NK_PATH_OR_ATOM, pos.to_u32(), end_tok.to_u32())
+        pn.allow_mask = allow_mask
+        pn.deny_mask = deny_mask
+        pn.flags = NF_PURE_PLACE | NF_IS_SIMPLE_EXPR | (if in_test { NF_IN_TEST } else { 0u16 })
+        return (alloc_node(mut a, pn), p)
+    }
+
+    if k == TK_LIFETIME && pos + 1 < limit && tok_kind(ts, pos + 1) == TK_COLON && pos + 2 < limit && tok_kind(ts, pos + 2) == TK_LBRACE {
+        return parse_block(
+            ts, src, mut a, pos + 2, in_test, in_extern, true, false, false, allow_mask, deny_mask, depth + 1,
+        )
+    }
+
+    (NODE_NONE, pos + 1)
+}
+
+priv fn parse_enum_variants(ts: TokenStream, src: [u8], mut a: AstArena, open_b: u64, close_b: u64) -> (u32, u32) {
+    let ids: Vec<u32> = []
+    let p = open_b + 1
+    while p < close_b {
+        let dummy = empty_scope_attrs()
+        p = consume_outer_attrs(ts, src, p, mut dummy)
+        if p >= close_b { break }
+        if tok_kind(ts, p) == TK_IDENT {
+            let vn = make_node(NK_VARIANT, p.to_u32(), p.to_u32())
+            vn.name_tok = p.to_u32()
+            ids.push(alloc_node(mut a, vn))
+            p += 1
+        }
+        while p < close_b {
+            let k = tok_kind(ts, p)
+            if k == TK_COMMA {
+                p += 1
+                break
+            }
+            if k == TK_LPAREN { p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN) }
+            else if k == TK_LBRACE { p = skip_balanced(ts, p, TK_LBRACE, TK_RBRACE) }
+            else if k == TK_LBRACK { p = skip_balanced(ts, p, TK_LBRACK, TK_RBRACK) }
+            else { p += 1 }
+        }
+    }
+    push_children_slice(mut a, ids)
+}
+
+priv fn parse_item(
+    ts: TokenStream,
+    src: [u8],
+    mut a: AstArena,
+    pos: u64,
+    limit: u64,
+    attrs: ScopeAttrs,
+    in_test: bool,
+    in_extern: bool,
+    allow_mask: u32,
+    deny_mask: u32,
+    depth: u64,
+) -> (u32, u64) {
+    if pos >= limit || depth >= MAX_PARSE_DEPTH { return (NODE_NONE, pos) }
+    let has_safety = attrs.has_safety
+    let p = pos
+    let is_unsafe = false
+
+    while p < limit {
+        let k = tok_kind(ts, p)
+        if tok_has_safety(ts, p) { has_safety = true }
+        if k == TK_KW_PUB {
+            p += 1
+            if p < limit && tok_kind(ts, p) == TK_LPAREN {
+                p = skip_balanced(ts, p, TK_LPAREN, TK_RPAREN)
+            }
+            continue
+        }
+        if k == TK_KW_ASYNC || k == TK_KW_CONST {
+            if k == TK_KW_CONST && p + 1 < limit && tok_kind(ts, p + 1) != TK_KW_FN && tok_kind(ts, p + 1) != TK_KW_UNSAFE {
+                break
+            }
+            p += 1
+            continue
+        }
+        if k == TK_KW_UNSAFE {
+            is_unsafe = true
+            p += 1
+            continue
+        }
+        if k == TK_KW_EXTERN {
+            p += 1
+            if p < limit && tok_kind(ts, p) == TK_STRING { p += 1 }
+            if p < limit && tok_kind(ts, p) == TK_LBRACE {
+                let (blk_id, after_b) = parse_block(
+                    ts, src, mut a, p, in_test, true, false, false, false, allow_mask, deny_mask, depth + 1,
+                )
+                let en = make_node(NK_EXTERN_BLOCK, pos.to_u32(), (after_b - 1).to_u32())
+                en.lhs = blk_id
+                en.allow_mask = allow_mask
+                en.deny_mask = deny_mask
+                if in_test { en.flags = NF_IN_TEST }
+                return (alloc_node(mut a, en), after_b)
+            }
+            continue
+        }
+        break
+    }
+
+    if p >= limit { return (NODE_NONE, limit) }
+    let kw = tok_kind(ts, p)
+
+    if kw == TK_KW_MOD {
+        let name_tok = if p + 1 < limit && tok_kind(ts, p + 1) == TK_IDENT { p + 1 } else { p }
+        let cur = name_tok + 1
+        let body_id = NODE_NONE
+        if cur < limit && tok_kind(ts, cur) == TK_LBRACE {
+            let (bid, after_b) = parse_block(
+                ts, src, mut a, cur, in_test, in_extern, false, false, false, allow_mask, deny_mask, depth + 1,
+            )
+            body_id = bid
+            cur = after_b
+        } else if cur < limit && tok_kind(ts, cur) == TK_SEMI {
+            cur += 1
+        }
+        let mn = make_node(NK_MOD, pos.to_u32(), (if cur > pos { cur - 1 } else { pos }).to_u32())
+        mn.name_tok = name_tok.to_u32()
+        mn.lhs = body_id
+        mn.allow_mask = allow_mask
+        mn.deny_mask = deny_mask
+        let mf: u16 = 0u16
+        if in_test { mf = mf | NF_IN_TEST }
+        if in_extern { mf = mf | NF_IN_EXTERN }
+        mn.flags = mf
+        return (alloc_node(mut a, mn), cur)
+    }
+
+    if kw == TK_KW_FN {
+        let name_tok = if p + 1 < limit && tok_kind(ts, p + 1) == TK_IDENT { p + 1 } else { p }
+        let cur = name_tok + 1
+        if cur < limit && tok_kind(ts, cur) == TK_LT {
+            let gd: u64 = 1
+            cur += 1
+            while cur < limit && gd > 0 {
+                if tok_kind(ts, cur) == TK_LT { gd += 1 }
+                else if tok_kind(ts, cur) == TK_GT { gd -= 1 }
+                else if tok_kind(ts, cur) == TK_LPAREN || tok_kind(ts, cur) == TK_LBRACE || tok_kind(ts, cur) == TK_SEMI { break }
+                cur += 1
+            }
+        }
+        if cur < limit && tok_kind(ts, cur) == TK_LPAREN {
+            cur = skip_balanced(ts, cur, TK_LPAREN, TK_RPAREN)
+        }
+        let has_ret_type = false
+        while cur < limit {
+            let tk = tok_kind(ts, cur)
+            if tk == TK_LBRACE || tk == TK_SEMI { break }
+            if tk == TK_ARROW { has_ret_type = true }
+            cur += 1
+        }
+        let body_id = NODE_NONE
+        if cur < limit && tok_kind(ts, cur) == TK_LBRACE {
+            let (bid, after_b) = parse_block(
+                ts, src, mut a, cur, in_test, in_extern, false, false, false, allow_mask, deny_mask, depth + 1,
+            )
+            body_id = bid
+            cur = after_b
+        } else if cur < limit && tok_kind(ts, cur) == TK_SEMI {
+            cur += 1
+        }
+        let fn_node = make_node(NK_FN, pos.to_u32(), (if cur > pos { cur - 1 } else { pos }).to_u32())
+        fn_node.name_tok = name_tok.to_u32()
+        fn_node.lhs = body_id
+        fn_node.allow_mask = allow_mask
+        fn_node.deny_mask = deny_mask
+        let ff: u16 = 0u16
+        if is_unsafe { ff = ff | NF_UNSAFE }
+        if has_safety { ff = ff | NF_HAS_SAFETY }
+        if in_test { ff = ff | NF_IN_TEST }
+        if in_extern { ff = ff | NF_IN_EXTERN }
+        if has_ret_type { ff = ff | NF_HAS_RET_TYPE }
+        fn_node.flags = ff
+        return (alloc_node(mut a, fn_node), cur)
+    }
+
+    if kw == TK_KW_STRUCT || kw == TK_KW_ENUM || kw == TK_KW_TRAIT {
+        let name_tok = if p + 1 < limit && tok_kind(ts, p + 1) == TK_IDENT { p + 1 } else { p }
+        let cur = name_tok + 1
+        while cur < limit && tok_kind(ts, cur) != TK_LBRACE && tok_kind(ts, cur) != TK_SEMI {
+            if tok_kind(ts, cur) == TK_LPAREN { cur = skip_balanced(ts, cur, TK_LPAREN, TK_RPAREN) }
+            else { cur += 1 }
+        }
+        let c_start = 0u32
+        let c_len = 0u32
+        if cur < limit && tok_kind(ts, cur) == TK_LBRACE {
+            let after_b = skip_balanced(ts, cur, TK_LBRACE, TK_RBRACE)
+            let close_b = after_b - 1
+            if kw == TK_KW_ENUM {
+                let (vs, vl) = parse_enum_variants(ts, src, mut a, cur, close_b)
+                c_start = vs
+                c_len = vl
+            } else if kw == TK_KW_TRAIT {
+                let (blk_id, _) = parse_block(
+                    ts, src, mut a, cur, in_test, in_extern, false, false, false, allow_mask, deny_mask, depth + 1,
+                )
+                c_start = blk_id
+                c_len = 1u32
+            }
+            cur = after_b
+        } else if cur < limit && tok_kind(ts, cur) == TK_SEMI {
+            cur += 1
+        }
+        let tn = make_node(NK_TYPE_DECL, pos.to_u32(), (if cur > pos { cur - 1 } else { pos }).to_u32())
+        tn.name_tok = name_tok.to_u32()
+        tn.lhs = c_start
+        tn.rhs = c_len
+        tn.extra = if kw == TK_KW_STRUCT { TY_STRUCT } else if kw == TK_KW_ENUM { TY_ENUM } else { TY_TRAIT }
+        tn.allow_mask = allow_mask
+        tn.deny_mask = deny_mask
+        let tf: u16 = 0u16
+        if in_test { tf = tf | NF_IN_TEST }
+        if in_extern { tf = tf | NF_IN_EXTERN }
+        if attrs.repr_c { tf = tf | NF_REPR_C }
+        tn.flags = tf
+        return (alloc_node(mut a, tn), cur)
+    }
+
+    if kw == TK_KW_CONST || kw == TK_KW_STATIC {
+        let name_tok = p + 1
+        if kw == TK_KW_STATIC && name_tok < limit && tok_kind(ts, name_tok) == TK_KW_MUT {
+            name_tok += 1
+        }
+        let cur = if name_tok < limit { name_tok + 1 } else { p + 1 }
+        while cur < limit && tok_kind(ts, cur) != TK_EQ && tok_kind(ts, cur) != TK_SEMI {
+            cur += 1
+        }
+        let rhs_expr = NODE_NONE
+        if cur < limit && tok_kind(ts, cur) == TK_EQ {
+            let (expr_id, after_e) = parse_expr(
+                ts, src, mut a, cur + 1, limit, false, false, in_test, in_extern, allow_mask, deny_mask, depth + 1,
+            )
+            rhs_expr = expr_id
+            cur = after_e
+        }
+        if cur < limit && tok_kind(ts, cur) == TK_SEMI { cur += 1 }
+        let cn = make_node(NK_CONST_DECL, pos.to_u32(), (if cur > pos { cur - 1 } else { pos }).to_u32())
+        cn.name_tok = if name_tok < limit { name_tok.to_u32() } else { pos.to_u32() }
+        cn.lhs = rhs_expr
+        cn.allow_mask = allow_mask
+        cn.deny_mask = deny_mask
+        let cf: u16 = 0u16
+        if in_test { cf = cf | NF_IN_TEST }
+        if in_extern { cf = cf | NF_IN_EXTERN }
+        cn.flags = cf
+        return (alloc_node(mut a, cn), cur)
+    }
+
+    if kw == TK_KW_IMPL {
+        let cur = p + 1
+        while cur < limit && tok_kind(ts, cur) != TK_LBRACE && tok_kind(ts, cur) != TK_SEMI {
+            if tok_kind(ts, cur) == TK_LPAREN { cur = skip_balanced(ts, cur, TK_LPAREN, TK_RPAREN) }
+            else { cur += 1 }
+        }
+        let body_id = NODE_NONE
+        if cur < limit && tok_kind(ts, cur) == TK_LBRACE {
+            let (bid, after_b) = parse_block(
+                ts, src, mut a, cur, in_test, in_extern, false, false, false, allow_mask, deny_mask, depth + 1,
+            )
+            body_id = bid
+            cur = after_b
+        } else if cur < limit && tok_kind(ts, cur) == TK_SEMI {
+            cur += 1
+        }
+        let im = make_node(NK_IMPL, pos.to_u32(), (if cur > pos { cur - 1 } else { pos }).to_u32())
+        im.lhs = body_id
+        im.allow_mask = allow_mask
+        im.deny_mask = deny_mask
+        let imf: u16 = 0u16
+        if is_unsafe { imf = imf | NF_UNSAFE }
+        if has_safety { imf = imf | NF_HAS_SAFETY }
+        if in_test { imf = imf | NF_IN_TEST }
+        im.flags = imf
+        return (alloc_node(mut a, im), cur)
+    }
+
+    parse_stmt_or_expr(ts, src, mut a, p, limit, has_safety, in_test, in_extern, allow_mask, deny_mask, depth + 1)
+}
+
+priv fn parse_rust_module(ts: TokenStream, src: [u8], file_in_test: bool, base_mask: u32) -> (AstArena, u32) {
+    let n = tok_len_count(ts)
+    let a = new_ast_arena((n / 3) + 8)
+    let mod_in_test = file_in_test
+    let cur_allow: u32 = 0u32
+    let cur_deny: u32 = 0u32
+    let p: u64 = 0
+    let top_ids: Vec<u32> = []
+
+    while p < n {
+        if p + 2 < n && tok_kind(ts, p) == TK_HASH && tok_kind(ts, p + 1) == TK_BANG && tok_kind(ts, p + 2) == TK_LBRACK {
+            let inner = empty_scope_attrs()
+            p = consume_inner_attr(ts, src, p, mut inner)
+            cur_allow = (cur_allow | inner.allow_mask) & (ALL_RULES_MASK ^ inner.deny_mask)
+            cur_deny = (cur_deny | inner.deny_mask) & (ALL_RULES_MASK ^ inner.allow_mask)
+            if inner.in_test { mod_in_test = true }
+            continue
+        }
+        if tok_kind(ts, p) == TK_SEMI {
+            p += 1
+            continue
+        }
+        let attrs = empty_scope_attrs()
+        if tok_has_safety(ts, p) { attrs.has_safety = true }
+        let after_attrs = consume_outer_attrs(ts, src, p, mut attrs)
+        if after_attrs >= n { break }
+        if tok_has_safety(ts, after_attrs) { attrs.has_safety = true }
+
+        let eff_test = mod_in_test || attrs.in_test
+        let eff_allow = (cur_allow | attrs.allow_mask) & (ALL_RULES_MASK ^ attrs.deny_mask)
+        let eff_deny = (cur_deny | attrs.deny_mask) & (ALL_RULES_MASK ^ attrs.allow_mask)
+
+        let (item_id, next_p) = parse_item(
+            ts, src, mut a, after_attrs, n, attrs, eff_test, false, eff_allow, eff_deny, 0u64,
+        )
+        if item_id != NODE_NONE { top_ids.push(item_id) }
+        p = if next_p > after_attrs { next_p } else { after_attrs + 1 }
+    }
+
+    let (c_start, c_len) = push_children_slice(mut a, top_ids)
+    let root_node = make_node(NK_ROOT, 0u32, (if n > 0 { n - 1 } else { 0 }).to_u32())
+    root_node.lhs = c_start
+    root_node.rhs = c_len
+    root_node.allow_mask = cur_allow
+    root_node.deny_mask = cur_deny
+    if mod_in_test { root_node.flags = NF_IN_TEST }
+    let root_id = alloc_node(mut a, root_node)
+    a.root = root_id
+    let eff_mask = (base_mask & (ALL_RULES_MASK ^ cur_allow)) | cur_deny
+    (a, eff_mask)
+}

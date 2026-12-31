@@ -1,0 +1,480 @@
+namespace brslint
+
+priv fn node_span(ts: TokenStream, n: AstNode) -> Span {
+    let s = tok_start(ts, n.tok_start.to_u64())
+    let e = tok_end(ts, n.tok_end.to_u64())
+    let len = if e >= s { e - s } else { 1u32 }
+    Span { start: s, len }
+}
+
+priv fn tok_span(ts: TokenStream, tok_idx: u32) -> Span {
+    Span {
+        start: tok_start(ts, tok_idx.to_u64()),
+        len: tok_len(ts, tok_idx.to_u64()),
+    }
+}
+
+priv fn slice_for_node(ts: TokenStream, src: [u8], n: AstNode) -> str {
+    let s = tok_start(ts, n.tok_start.to_u64()).to_u64()
+    let e = tok_end(ts, n.tok_end.to_u64()).to_u64()
+    if e <= s || e > src.len() { return "" }
+    std.text.from_utf8_lossy(src[s..e])
+}
+
+priv fn is_snake_case_name(raw: [u8]) -> bool {
+    if raw.len() == 0 { return true }
+    let start: u64 = 0
+    if raw.len() >= 2 && raw[0] == 'r' && raw[1] == '#' {
+        start = 2
+    }
+    for i in start..raw.len() {
+        let c = raw[i]
+        if c >= 'A' && c <= 'Z' { return false }
+    }
+    true
+}
+
+priv fn is_upper_camel_name(raw: [u8]) -> bool {
+    if raw.len() == 0 { return true }
+    let start: u64 = 0
+    if raw.len() >= 2 && raw[0] == 'r' && raw[1] == '#' {
+        start = 2
+    }
+    while start < raw.len() && raw[start] == '_' {
+        start += 1
+    }
+    if start >= raw.len() { return true }
+    let first = raw[start]
+    if first >= 'a' && first <= 'z' { return false }
+    for i in (start + 1)..raw.len() {
+        if raw[i] == '_' { return false }
+    }
+    true
+}
+
+priv fn is_screaming_snake_name(raw: [u8]) -> bool {
+    if raw.len() == 0 || (raw.len() == 1 && raw[0] == '_') { return true }
+    let start: u64 = 0
+    if raw.len() >= 2 && raw[0] == 'r' && raw[1] == '#' {
+        start = 2
+    }
+    for i in start..raw.len() {
+        let c = raw[i]
+        if c >= 'a' && c <= 'z' { return false }
+    }
+    true
+}
+
+priv fn pure_tokens_equal(ts: TokenStream, src: [u8], a_node: AstNode, b_node: AstNode) -> bool {
+    if !node_has_flag(a_node, NF_PURE_PLACE) || !node_has_flag(b_node, NF_PURE_PLACE) {
+        return false
+    }
+    let len_a = a_node.tok_end - a_node.tok_start
+    let len_b = b_node.tok_end - b_node.tok_start
+    if len_a != len_b { return false }
+    let count = len_a.to_u64() + 1
+    for i in 0u64..count {
+        let ta = a_node.tok_start.to_u64() + i
+        let tb = b_node.tok_start.to_u64() + i
+        if tok_kind(ts, ta) != tok_kind(ts, tb) { return false }
+        if !std.bytes.eq(tok_bytes(ts, src, ta), tok_bytes(ts, src, tb)) { return false }
+    }
+    true
+}
+
+priv fn effective_rule_mask(base_mask: u32, allow_mask: u32, deny_mask: u32) -> u32 {
+    (base_mask & (ALL_RULES_MASK ^ allow_mask)) | deny_mask
+}
+
+priv fn emit_finding(
+    mut out: Vec<RawFinding>,
+    mask: u32,
+    rule_id: u8,
+    span: Span,
+    message: str,
+    help: str,
+    fix: Option<FixEdit>,
+) {
+    if !rule_enabled(mask, rule_id) { return }
+    out.push(RawFinding {
+        rule_id,
+        span,
+        message: message.clone(),
+        help: help.clone(),
+        fix: fix.clone(),
+    })
+}
+
+priv fn check_args_range(
+    a: AstArena,
+    ts: TokenStream,
+    src: [u8],
+    args_start: u32,
+    args_len: u32,
+    eff_mask: u32,
+    eff_test: bool,
+    eff_extern: bool,
+    is_lib_file: bool,
+    mut out: Vec<RawFinding>,
+) {
+    let c0 = args_start.to_u64()
+    let cn = args_len.to_u64()
+    for i in 0u64..cn {
+        let cid = a.children[c0 + i]
+        check_node(a, ts, src, cid, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+    }
+}
+
+priv fn check_node(
+    a: AstArena,
+    ts: TokenStream,
+    src: [u8],
+    node_id: u32,
+    base_mask: u32,
+    in_test: bool,
+    in_extern: bool,
+    is_lib_file: bool,
+    is_tail_of_fn: bool,
+    mut out: Vec<RawFinding>,
+) {
+    if node_id == NODE_NONE || node_id.to_u64() >= a.nodes.len() { return }
+    let n = a.nodes[node_id.to_u64()]
+    let eff_mask = effective_rule_mask(base_mask, n.allow_mask, n.deny_mask)
+    let eff_test = in_test || node_has_flag(n, NF_IN_TEST)
+    let eff_extern = in_extern || node_has_flag(n, NF_IN_EXTERN)
+
+    match n.kind {
+        0u8 => {
+            check_args_range(a, ts, src, n.lhs, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+        }
+        1u8 => {
+            if !eff_extern && tok_kind(ts, n.name_tok.to_u64()) == TK_IDENT {
+                let name = tok_bytes(ts, src, n.name_tok.to_u64())
+                if !is_snake_case_name(name) {
+                    let s = std.text.from_utf8_lossy(name)
+                    emit_finding(
+                        mut out, eff_mask, RULE_NAMING, tok_span(ts, n.name_tok),
+                        "module `$s` should have a snake_case name",
+                        "rename module to snake_case",
+                        .None,
+                    )
+                }
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+        }
+        2u8 => {
+            if node_has_flag(n, NF_UNSAFE) && !node_has_flag(n, NF_HAS_SAFETY) {
+                emit_finding(
+                    mut out, eff_mask, RULE_UNSAFE_SAFETY, tok_span(ts, n.tok_start),
+                    "`unsafe fn` is missing a `// SAFETY:` or `/// # Safety` doc comment",
+                    "document the invariants callers must uphold above `unsafe fn`",
+                    .None,
+                )
+            }
+            if !eff_extern && tok_kind(ts, n.name_tok.to_u64()) == TK_IDENT {
+                let name = tok_bytes(ts, src, n.name_tok.to_u64())
+                if !is_snake_case_name(name) {
+                    let s = std.text.from_utf8_lossy(name)
+                    emit_finding(
+                        mut out, eff_mask, RULE_NAMING, tok_span(ts, n.name_tok),
+                        "function `$s` should have a snake_case name",
+                        "rename function to snake_case",
+                        .None,
+                    )
+                }
+            }
+            if n.lhs != NODE_NONE {
+                let body = a.nodes[n.lhs.to_u64()]
+                let body_mask = effective_rule_mask(eff_mask, body.allow_mask, body.deny_mask)
+                let c0 = body.lhs.to_u64()
+                let cn = body.rhs.to_u64()
+                for i in 0u64..cn {
+                    let is_last = i + 1 == cn
+                    let cid = a.children[c0 + i]
+                    check_node(a, ts, src, cid, body_mask, eff_test, eff_extern, is_lib_file, is_last, mut out)
+                }
+            }
+        }
+        3u8 => {
+            let skip_naming = eff_extern || node_has_flag(n, NF_REPR_C)
+            if !skip_naming && tok_kind(ts, n.name_tok.to_u64()) == TK_IDENT {
+                let name = tok_bytes(ts, src, n.name_tok.to_u64())
+                if !is_upper_camel_name(name) {
+                    let s = std.text.from_utf8_lossy(name)
+                    let kind_label = if n.extra == TY_STRUCT { "struct" } else if n.extra == TY_ENUM { "enum" } else { "trait" }
+                    emit_finding(
+                        mut out, eff_mask, RULE_NAMING, tok_span(ts, n.name_tok),
+                        "$kind_label `$s` should have an UpperCamelCase name",
+                        "rename type to UpperCamelCase",
+                        .None,
+                    )
+                }
+            }
+            if n.extra == TY_ENUM {
+                let c0 = n.lhs.to_u64()
+                let cn = n.rhs.to_u64()
+                for i in 0u64..cn {
+                    let vid = a.children[c0 + i]
+                    let vnode = a.nodes[vid.to_u64()]
+                    if !skip_naming && tok_kind(ts, vnode.name_tok.to_u64()) == TK_IDENT {
+                        let vname = tok_bytes(ts, src, vnode.name_tok.to_u64())
+                        if !is_upper_camel_name(vname) {
+                            let vs = std.text.from_utf8_lossy(vname)
+                            emit_finding(
+                                mut out, eff_mask, RULE_NAMING, tok_span(ts, vnode.name_tok),
+                                "enum variant `$vs` should have an UpperCamelCase name",
+                                "rename variant to UpperCamelCase",
+                                .None,
+                            )
+                        }
+                    }
+                }
+            } else if n.extra == TY_TRAIT && n.rhs == 1u32 {
+                check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            }
+        }
+        5u8 => {
+            if !eff_extern && tok_kind(ts, n.name_tok.to_u64()) == TK_IDENT {
+                let name = tok_bytes(ts, src, n.name_tok.to_u64())
+                if !is_screaming_snake_name(name) {
+                    let s = std.text.from_utf8_lossy(name)
+                    emit_finding(
+                        mut out, eff_mask, RULE_NAMING, tok_span(ts, n.name_tok),
+                        "constant/static `$s` should have a SCREAMING_SNAKE_CASE name",
+                        "rename constant/static to SCREAMING_SNAKE_CASE",
+                        .None,
+                    )
+                }
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+        }
+        6u8 => {
+            if node_has_flag(n, NF_UNSAFE) && !node_has_flag(n, NF_HAS_SAFETY) {
+                emit_finding(
+                    mut out, eff_mask, RULE_UNSAFE_SAFETY, tok_span(ts, n.tok_start),
+                    "`unsafe impl` is missing a `// SAFETY:` comment",
+                    "explain why the unsafe trait invariants hold above `unsafe impl`",
+                    .None,
+                )
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+        }
+        7u8 => {
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, true, is_lib_file, false, mut out)
+        }
+        8u8 => {
+            if node_has_flag(n, NF_UNSAFE) && !node_has_flag(n, NF_HAS_SAFETY) {
+                emit_finding(
+                    mut out, eff_mask, RULE_UNSAFE_SAFETY, tok_span(ts, n.tok_start),
+                    "`unsafe` block is missing a preceding `// SAFETY:` comment",
+                    "add a `// SAFETY: ...` comment above the `unsafe` block",
+                    .None,
+                )
+            }
+            if node_has_flag(n, NF_CTRL_BLOCK) && node_has_flag(n, NF_EMPTY_NO_COMMENT) {
+                emit_finding(
+                    mut out, eff_mask, RULE_EMPTY_BLOCK, node_span(ts, n),
+                    "empty control-flow block has no explanatory comment",
+                    "remove the empty block or add a comment explaining why it is empty",
+                    .None,
+                )
+            }
+            check_args_range(a, ts, src, n.lhs, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+        }
+        9u8 => {
+            if is_tail_of_fn {
+                let sp = node_span(ts, n)
+                let fix: Option<FixEdit> = if n.lhs != NODE_NONE {
+                    let expr_node = a.nodes[n.lhs.to_u64()]
+                    let rep = slice_for_node(ts, src, expr_node)
+                    if rep != "" {
+                        .Some(FixEdit { start: sp.start, end: sp.start + sp.len, replacement: rep })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .Some(FixEdit { start: sp.start, end: sp.start + sp.len, replacement: "" })
+                }
+                emit_finding(
+                    mut out, eff_mask, RULE_NEEDLESS_RETURN, sp,
+                    "unneeded `return` statement at end of function",
+                    "remove the `return` keyword and trailing semicolon",
+                    fix,
+                )
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+        }
+        10u8 => {
+            let mname = tok_bytes(ts, src, n.name_tok.to_u64())
+            let sp = node_span(ts, n)
+            if std.bytes.eq(mname, b"dbg") {
+                let fix: Option<FixEdit> = if node_has_flag(n, NF_SINGLE_ARG) && n.lhs != NODE_NONE {
+                    let inner = a.nodes[n.lhs.to_u64()]
+                    let raw_inner = slice_for_node(ts, src, inner)
+                    if raw_inner != "" {
+                        let rep = if node_has_flag(inner, NF_IS_SIMPLE_EXPR) {
+                            raw_inner
+                        } else {
+                            "($raw_inner)"
+                        }
+                        .Some(FixEdit { start: sp.start, end: sp.start + sp.len, replacement: rep })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                emit_finding(
+                    mut out, eff_mask, RULE_DBG_MACRO, sp,
+                    "`dbg!` macro left in source code",
+                    "remove `dbg!` or replace it with structured logging",
+                    fix,
+                )
+            } else if !eff_test && (std.bytes.eq(mname, b"todo") || std.bytes.eq(mname, b"unimplemented")) {
+                let ms = std.text.from_utf8_lossy(mname)
+                emit_finding(
+                    mut out, eff_mask, RULE_TODO_MACRO, sp,
+                    "`$ms!` macro in production code will panic at runtime",
+                    "complete the implementation or return an explicit error",
+                    .None,
+                )
+            } else if is_lib_file && !eff_test && (std.bytes.eq(mname, b"println") || std.bytes.eq(mname, b"eprintln")) {
+                let ms = std.text.from_utf8_lossy(mname)
+                emit_finding(
+                    mut out, eff_mask, RULE_PRINTLN_LIB, sp,
+                    "`$ms!` macro called inside a library module",
+                    "return structured data or use `log` / `tracing` instead of printing directly",
+                    .None,
+                )
+            }
+            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+        }
+        11u8 => {
+            let mname = tok_bytes(ts, src, n.name_tok.to_u64())
+            if !eff_test && n.rhs == 0u32 && std.bytes.eq(mname, b"unwrap") {
+                emit_finding(
+                    mut out, eff_mask, RULE_UNWRAP_PROD, tok_span(ts, n.name_tok),
+                    "calling `.unwrap()` in non-test code may panic at runtime",
+                    "propagate with `?`, handle with `match`, or use `.expect(\"reason\")`",
+                    .None,
+                )
+            } else if n.rhs == 0u32 && std.bytes.eq(mname, b"clone") && n.lhs != NODE_NONE {
+                let recv = a.nodes[n.lhs.to_u64()]
+                let is_redundant = recv.kind == NK_LITERAL
+                    || (recv.kind == NK_PAREN && node_has_flag(recv, NF_IS_REF_EXPR))
+                if is_redundant {
+                    let sp = node_span(ts, n)
+                    let dot_start = tok_start(ts, n.extra.to_u64())
+                    let end_off = sp.start + sp.len
+                    let fix: Option<FixEdit> = if end_off > dot_start {
+                        .Some(FixEdit { start: dot_start, end: end_off, replacement: "" })
+                    } else {
+                        .None
+                    }
+                    emit_finding(
+                        mut out, eff_mask, RULE_REDUNDANT_CLONE, Span { start: dot_start, len: end_off - dot_start },
+                        "redundant `.clone()` on a `Copy` literal or shared reference",
+                        "remove `.clone()`",
+                        fix,
+                    )
+                }
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+        }
+        12u8 => {
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+        }
+        13u8 => {
+            let op_k = n.extra.to_u8()
+            if is_comparison_op(op_k) && n.lhs != NODE_NONE && n.rhs != NODE_NONE {
+                let lhs_n = a.nodes[n.lhs.to_u64()]
+                let rhs_n = a.nodes[n.rhs.to_u64()]
+                let sp = node_span(ts, n)
+                if (op_k == TK_EQ2 || op_k == TK_NE)
+                    && ((lhs_n.kind == NK_LITERAL && (lhs_n.extra == LIT_BOOL_TRUE || lhs_n.extra == LIT_BOOL_FALSE))
+                        || (rhs_n.kind == NK_LITERAL && (rhs_n.extra == LIT_BOOL_TRUE || rhs_n.extra == LIT_BOOL_FALSE)))
+                {
+                    let lhs_is_lit = lhs_n.kind == NK_LITERAL && (lhs_n.extra == LIT_BOOL_TRUE || lhs_n.extra == LIT_BOOL_FALSE)
+                    let bool_val = if lhs_is_lit { lhs_n.extra == LIT_BOOL_TRUE } else { rhs_n.extra == LIT_BOOL_TRUE }
+                    let other = if lhs_is_lit { rhs_n } else { lhs_n }
+                    let other_src = slice_for_node(ts, src, other)
+                    let negate = (op_k == TK_EQ2 && !bool_val) || (op_k == TK_NE && bool_val)
+                    let fix: Option<FixEdit> = if other_src != "" {
+                        let rep = if !negate {
+                            other_src
+                        } else if node_has_flag(other, NF_IS_SIMPLE_EXPR) {
+                            "!$other_src"
+                        } else {
+                            "!($other_src)"
+                        }
+                        .Some(FixEdit { start: sp.start, end: sp.start + sp.len, replacement: rep })
+                    } else {
+                        .None
+                    }
+                    emit_finding(
+                        mut out, eff_mask, RULE_BOOL_CMP, sp,
+                        "redundant comparison against boolean literal",
+                        "use the boolean expression directly (or negate with `!`)",
+                        fix,
+                    )
+                } else if pure_tokens_equal(ts, src, lhs_n, rhs_n) {
+                    emit_finding(
+                        mut out, eff_mask, RULE_SELF_CMP, sp,
+                        "identical left and right operands in comparison",
+                        "check for a typo in one of the operands",
+                        .None,
+                    )
+                }
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+        }
+        14u8 => {
+            if n.extra == TK_BANG.to_u32() && n.lhs != NODE_NONE {
+                let inner = a.nodes[n.lhs.to_u64()]
+                if inner.kind == NK_UNARY && inner.extra == TK_BANG.to_u32() {
+                    emit_finding(
+                        mut out, eff_mask, RULE_DOUBLE_NEG, node_span(ts, n),
+                        "double logical negation `!!`",
+                        "simplify or convert explicitly to a boolean",
+                        .None,
+                    )
+                }
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+        }
+        15u8 => {
+            if n.args_len > 0u32 {
+                check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            } else {
+                check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            }
+        }
+        17u8 => {
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            if n.rhs != NODE_NONE {
+                check_node(a, ts, src, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            }
+        }
+        18u8 => {
+            if n.args_len > 0u32 {
+                check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn lint_bytes(src: [u8], is_lib_file: bool, file_in_test: bool, base_mask: u32) -> (Vec<RawFinding>, u64) {
+    let lines = count_lines_fast(src)
+    let ts = lex_rust(src)
+    if tok_len_count(ts) == 0 {
+        return ([], lines)
+    }
+    let (arena, root_mask) = parse_rust_module(ts, src, file_in_test, base_mask)
+    let findings: Vec<RawFinding> = []
+    check_node(arena, ts, src, arena.root, root_mask, file_in_test, false, is_lib_file, false, mut findings)
+    (findings, lines)
+}

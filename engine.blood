@@ -1,0 +1,228 @@
+namespace brslint
+
+pub struct WorkerJob {
+    pub path: str,
+    pub is_lib: bool,
+    pub in_test: bool,
+    pub mask: u32,
+    pub do_fix: bool,
+}
+
+pub struct FileOutcome {
+    pub path: str,
+    pub bytes_len: u64,
+    pub lines_count: u64,
+    pub fixes_applied: u64,
+    pub diagnostics: Vec<Diagnostic>,
+    pub io_error: Option<str>,
+}
+
+priv fn analyze_loaded_bytes(
+    job: WorkerJob,
+    bytes: [u8],
+) -> (Vec<Diagnostic>, u64, u64, Option<(std.bytes.Bytes, u64)>) {
+    let (findings, lines) = lint_bytes(bytes, job.is_lib, job.in_test, job.mask)
+    if !job.do_fix || findings.len() == 0 {
+        let diags = materialize_diagnostics(job.path, bytes, findings)
+        return (diags, lines, bytes.len(), .None)
+    }
+
+    let (first_patched, first_applied) = apply_fixes_to_bytes(bytes, findings)
+    if first_applied == 0 {
+        let diags = materialize_diagnostics(job.path, bytes, findings)
+        return (diags, lines, bytes.len(), .None)
+    }
+
+    let cur = first_patched
+    let total_applied = first_applied
+    let cur_lines = lines
+    let final_findings: Vec<RawFinding> = []
+
+    for pass in 0u64..4u64 {
+        let (next_findings, next_lines) = lint_bytes(cur.view_of(), job.is_lib, job.in_test, job.mask)
+        cur_lines = next_lines
+        if pass == 3 || next_findings.len() == 0 {
+            final_findings = next_findings
+            break
+        }
+        let (next_patched, next_applied) = apply_fixes_to_bytes(cur.view_of(), next_findings)
+        if next_applied == 0 {
+            final_findings = next_findings
+            break
+        }
+        cur = next_patched
+        total_applied += next_applied
+    }
+
+    let diags = materialize_diagnostics(job.path, cur.view_of(), final_findings)
+    let blen = cur.len()
+    (diags, cur_lines, blen, .Some((cur, total_applied)))
+}
+
+priv fn finalize_outcome(
+    path: str,
+    move diags: Vec<Diagnostic>,
+    lines: u64,
+    blen: u64,
+    move fix_opt: Option<(std.bytes.Bytes, u64)>,
+) -> FileOutcome needs { std.sys.Fs } {
+    if fix_opt is .Some((patched, applied)) {
+        let wr = try { std.sys.Fs.write_atomic(path, patched.view_of())? }
+        if wr is .Err(std.sys.IoError { kind, path: ep }) {
+            return FileOutcome {
+                path: path.clone(),
+                bytes_len: blen,
+                lines_count: lines,
+                fixes_applied: 0,
+                diagnostics: diags,
+                io_error: .Some("failed to write fixes: $kind ($ep)"),
+            }
+        }
+        return FileOutcome {
+            path: path.clone(),
+            bytes_len: blen,
+            lines_count: lines,
+            fixes_applied: applied,
+            diagnostics: diags,
+            io_error: .None,
+        }
+    }
+    FileOutcome {
+        path: path.clone(),
+        bytes_len: blen,
+        lines_count: lines,
+        fixes_applied: 0,
+        diagnostics: diags,
+        io_error: .None,
+    }
+}
+
+priv fn process_file_job(job: WorkerJob) -> FileOutcome needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(job.path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return FileOutcome {
+                path: job.path.clone(),
+                bytes_len: 0,
+                lines_count: 0,
+                fixes_applied: 0,
+                diagnostics: [],
+                io_error: .Some("stat failed: $kind"),
+            }
+        }
+    }
+
+    if st.len == 0 {
+        let (diags, lines, _, _) = analyze_loaded_bytes(job, b"")
+        return FileOutcome {
+            path: job.path.clone(),
+            bytes_len: 0,
+            lines_count: lines,
+            fixes_applied: 0,
+            diagnostics: diags,
+            io_error: .None,
+        }
+    }
+
+    if !job.do_fix {
+        let mmap_res = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(job.path))? }
+        match mmap_res {
+            .Ok(map) => {
+                let (diags, lines, blen, fix_opt) = analyze_loaded_bytes(job, map.view_of())
+                if (try std.ReadMap.close(move map)) is .Err(std.os.Errno { code }) {
+                    return FileOutcome {
+                        path: job.path.clone(),
+                        bytes_len: blen,
+                        lines_count: lines,
+                        fixes_applied: 0,
+                        diagnostics: diags,
+                        io_error: .Some("failed to close read map (errno $code)"),
+                    }
+                }
+                return finalize_outcome(job.path, move diags, lines, blen, move fix_opt)
+            }
+            .Err(_) => ()
+        }
+    }
+
+    // Read via Fs.read_into when `--fix` is enabled (avoids Windows mapped-file lock) or as fallback.
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    let rr = try { std.sys.Fs.read_into(job.path, mut buf)? }
+    if rr is .Err(std.sys.IoError { kind, .. }) {
+        return FileOutcome {
+            path: job.path.clone(),
+            bytes_len: 0,
+            lines_count: 0,
+            fixes_applied: 0,
+            diagnostics: [],
+            io_error: .Some("read failed: $kind"),
+        }
+    }
+    let (diags, lines, blen, fix_opt) = analyze_loaded_bytes(job, buf.view_of())
+    finalize_outcome(job.path, move diags, lines, blen, move fix_opt)
+}
+
+priv fn run_lint_pipeline(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let mask = match build_rule_mask(args.select, args.ignore) {
+        .Ok(m) => m
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let (targets, disc_errors) = discover_rust_files(args.paths, args.no_gitignore)
+    let jobs: Vec<WorkerJob> = Vec.with_capacity(targets.len())
+    for t in move targets {
+        let in_test = !t.is_lib && is_test_target_path(t.path)
+        jobs.push(WorkerJob {
+            path: t.path,
+            is_lib: t.is_lib,
+            in_test,
+            mask,
+            do_fix: args.fix,
+        })
+    }
+
+    let outcomes: Vec<FileOutcome> = if jobs.len() == 0 {
+        []
+    } else if jobs.len() == 1 {
+        [process_file_job(jobs[0])]
+    } else {
+        std.tasks.par_map_dynamic(jobs, 4u64, { job => process_file_job(job) })
+    }
+
+    let end_ns = std.sys.Clock.now()
+    let elapsed_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0 }
+
+    let total_diags: u64 = 0
+    let has_io_err = disc_errors.len() > 0
+    for oc in outcomes {
+        if oc.io_error is .Some(_) { has_io_err = true }
+        total_diags += oc.diagnostics.len()
+    }
+
+    if args.json {
+        let js = render_json_output(outcomes, disc_errors, args.stats, elapsed_ns)
+        let out = std.bytes.Bytes.with_capacity(js.len() + 2)
+        out.push_str(js)
+        out.push_byte('\n')
+        if (try std.sys.Stdio.write_out(out.view_of())) is .Err(_) {
+            return 1u8
+        }
+    } else {
+        let out = std.bytes.Bytes.with_capacity(4096)
+        render_human_output(outcomes, disc_errors, args.stats, elapsed_ns, mut out)
+        if (try std.sys.Stdio.write_out(out.view_of())) is .Err(_) {
+            return 1u8
+        }
+    }
+
+    if has_io_err || (args.deny_warnings && total_diags > 0) {
+        1u8
+    } else {
+        0u8
+    }
+}

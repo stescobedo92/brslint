@@ -1,0 +1,39 @@
+namespace brslint
+
+/// Applies non-overlapping `FixEdit`s from `findings` onto `src` in a single pass.
+/// Returns `(patched_bytes, applied_count)`.
+priv fn apply_fixes_to_bytes(src: [u8], findings: [RawFinding]) -> (std.bytes.Bytes, u64) {
+    let edits: Vec<FixEdit> = []
+    for f in findings {
+        if f.fix is .Some(ed) {
+            if ed.start <= ed.end && ed.end.to_u64() <= src.len() {
+                edits.push(ed.clone())
+            }
+        }
+    }
+    if edits.len() == 0 {
+        return (std.bytes.Bytes.new(), 0)
+    }
+    edits.sort_by { a, b =>
+        let c = a.start.cmp(b.start)
+        if c is .Equal { a.end.cmp(b.end) } else { c }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let cursor: u64 = 0
+    let applied: u64 = 0
+    for ed in edits {
+        let s = ed.start.to_u64()
+        let e = ed.end.to_u64()
+        if s < cursor { continue }
+        if s > cursor {
+            out.push_bytes(src[cursor..s])
+        }
+        out.push_str(ed.replacement)
+        cursor = e
+        applied += 1
+    }
+    if cursor < src.len() {
+        out.push_bytes(src[cursor..src.len()])
+    }
+    (out, applied)
+}

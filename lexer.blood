@@ -1,0 +1,679 @@
+namespace brslint
+
+pub const TK_IDENT: u8 = 1u8
+pub const TK_NUMBER: u8 = 2u8
+pub const TK_STRING: u8 = 3u8
+pub const TK_CHAR: u8 = 4u8
+pub const TK_LIFETIME: u8 = 5u8
+pub const TK_LBRACE: u8 = 6u8
+pub const TK_RBRACE: u8 = 7u8
+pub const TK_LPAREN: u8 = 8u8
+pub const TK_RPAREN: u8 = 9u8
+pub const TK_LBRACK: u8 = 10u8
+pub const TK_RBRACK: u8 = 11u8
+pub const TK_SEMI: u8 = 12u8
+pub const TK_COLON: u8 = 13u8
+pub const TK_COLON2: u8 = 14u8
+pub const TK_COMMA: u8 = 15u8
+pub const TK_DOT: u8 = 16u8
+pub const TK_DOT2: u8 = 17u8
+pub const TK_BANG: u8 = 18u8
+pub const TK_EQ: u8 = 19u8
+pub const TK_EQ2: u8 = 20u8
+pub const TK_NE: u8 = 21u8
+pub const TK_LT: u8 = 22u8
+pub const TK_LE: u8 = 23u8
+pub const TK_GT: u8 = 24u8
+pub const TK_GE: u8 = 25u8
+pub const TK_AMP: u8 = 26u8
+pub const TK_AMP2: u8 = 27u8
+pub const TK_PIPE: u8 = 28u8
+pub const TK_PIPE2: u8 = 29u8
+pub const TK_ARROW: u8 = 30u8
+pub const TK_FAT_ARROW: u8 = 31u8
+pub const TK_HASH: u8 = 32u8
+pub const TK_AT: u8 = 33u8
+pub const TK_QUESTION: u8 = 34u8
+pub const TK_OTHER_OP: u8 = 35u8
+
+pub const TK_KW_FN: u8 = 40u8
+pub const TK_KW_UNSAFE: u8 = 41u8
+pub const TK_KW_PUB: u8 = 42u8
+pub const TK_KW_MOD: u8 = 43u8
+pub const TK_KW_STRUCT: u8 = 44u8
+pub const TK_KW_ENUM: u8 = 45u8
+pub const TK_KW_TRAIT: u8 = 46u8
+pub const TK_KW_IMPL: u8 = 47u8
+pub const TK_KW_CONST: u8 = 48u8
+pub const TK_KW_STATIC: u8 = 49u8
+pub const TK_KW_EXTERN: u8 = 50u8
+pub const TK_KW_ASYNC: u8 = 51u8
+pub const TK_KW_RETURN: u8 = 52u8
+pub const TK_KW_IF: u8 = 53u8
+pub const TK_KW_ELSE: u8 = 54u8
+pub const TK_KW_LOOP: u8 = 55u8
+pub const TK_KW_WHILE: u8 = 56u8
+pub const TK_KW_FOR: u8 = 57u8
+pub const TK_KW_MATCH: u8 = 58u8
+pub const TK_KW_TRUE: u8 = 59u8
+pub const TK_KW_FALSE: u8 = 60u8
+pub const TK_KW_LET: u8 = 61u8
+pub const TK_KW_MUT: u8 = 62u8
+pub const TK_KW_TYPE: u8 = 63u8
+pub const TK_KW_USE: u8 = 64u8
+pub const TK_KW_AS: u8 = 65u8
+pub const TK_KW_IN: u8 = 66u8
+pub const TK_KW_MOVE: u8 = 67u8
+pub const TK_KW_CRATE: u8 = 68u8
+pub const TK_KW_SELF: u8 = 69u8
+pub const TK_KW_SUPER: u8 = 70u8
+pub const TK_KW_WHERE: u8 = 71u8
+pub const TK_KW_DYN: u8 = 72u8
+pub const TK_KW_BREAK: u8 = 73u8
+pub const TK_KW_CONTINUE: u8 = 74u8
+pub const TK_KW_REF: u8 = 75u8
+
+pub const TF_SAFETY_BEFORE: u8 = 1u8
+pub const TF_COMMENT_BEFORE: u8 = 2u8
+
+pub struct TokenStream {
+    pub kinds: Vec<u8>,
+    pub starts: Vec<u32>,
+    pub lens: Vec<u32>,
+    pub flags: Vec<u8>,
+}
+
+priv fn new_token_stream(est_tokens: u64) -> TokenStream {
+    TokenStream {
+        kinds: Vec.with_capacity(est_tokens),
+        starts: Vec.with_capacity(est_tokens),
+        lens: Vec.with_capacity(est_tokens),
+        flags: Vec.with_capacity(est_tokens),
+    }
+}
+
+priv fn tok_len_count(ts: TokenStream) -> u64 {
+    ts.kinds.len()
+}
+
+priv fn tok_kind(ts: TokenStream, idx: u64) -> u8 {
+    ts.kinds[idx]
+}
+
+priv fn tok_start(ts: TokenStream, idx: u64) -> u32 {
+    ts.starts[idx]
+}
+
+priv fn tok_len(ts: TokenStream, idx: u64) -> u32 {
+    ts.lens[idx]
+}
+
+priv fn tok_end(ts: TokenStream, idx: u64) -> u32 {
+    ts.starts[idx] + ts.lens[idx]
+}
+
+priv fn tok_has_safety(ts: TokenStream, idx: u64) -> bool {
+    (ts.flags[idx] & TF_SAFETY_BEFORE) != 0u8
+}
+
+priv fn tok_has_comment_before(ts: TokenStream, idx: u64) -> bool {
+    (ts.flags[idx] & TF_COMMENT_BEFORE) != 0u8
+}
+
+priv fn tok_bytes(ts: TokenStream, src: [u8], idx: u64) -> [u8] {
+    let s = ts.starts[idx].to_u64()
+    let e = s + ts.lens[idx].to_u64()
+    src[s..e]
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Returns `true` when `src[from..to]` contains a `SAFETY:` or `# Safety` annotation.
+priv fn comment_has_safety(src: [u8], from: u64, to: u64) -> bool {
+    if to <= from + 5 { return false }
+    let at = from
+    while at + 6 <= to {
+        let pos = std.bytes.find_byte2(src, at, to, 's', 'S')
+        if pos + 6 > to { return false }
+        if std.bytes.eq_ignore_ascii_case(src, pos, pos + 6, "safety") {
+            let left_ok = pos == from || !is_ident_cont(src[pos - 1])
+            if left_ok {
+                let after = pos + 6
+                if after < to && src[after] == ':' {
+                    return true
+                }
+                // Check for doc heading `# Safety`
+                let back = pos
+                while back > from && (src[back - 1] == ' ' || src[back - 1] == '\t') {
+                    back -= 1
+                }
+                if back > from && src[back - 1] == '#' {
+                    return true
+                }
+                // Check uppercase `SAFETY` followed by whitespace or `-`
+                if src[pos] == 'S' && src[pos + 1] == 'A' && src[pos + 2] == 'F'
+                    && src[pos + 3] == 'E' && src[pos + 4] == 'T' && src[pos + 5] == 'Y'
+                {
+                    if after == to || src[after] == ' ' || src[after] == '\t' || src[after] == '-' {
+                        return true
+                    }
+                }
+            }
+        }
+        at = pos + 1
+    }
+    false
+}
+
+priv fn classify_keyword(src: [u8], s: u64, e: u64) -> u8 {
+    let n = e - s
+    let b0 = src[s]
+    if n == 2 {
+        if b0 == 'f' && src[s + 1] == 'n' { return TK_KW_FN }
+        if b0 == 'i' && src[s + 1] == 'f' { return TK_KW_IF }
+        if b0 == 'i' && src[s + 1] == 'n' { return TK_KW_IN }
+        if b0 == 'a' && src[s + 1] == 's' { return TK_KW_AS }
+        return TK_IDENT
+    }
+    if n == 3 {
+        if b0 == 'l' && src[s + 1] == 'e' && src[s + 2] == 't' { return TK_KW_LET }
+        if b0 == 'p' && src[s + 1] == 'u' && src[s + 2] == 'b' { return TK_KW_PUB }
+        if b0 == 'f' && src[s + 1] == 'o' && src[s + 2] == 'r' { return TK_KW_FOR }
+        if b0 == 'm' && src[s + 1] == 'o' && src[s + 2] == 'd' { return TK_KW_MOD }
+        if b0 == 'm' && src[s + 1] == 'u' && src[s + 2] == 't' { return TK_KW_MUT }
+        if b0 == 'u' && src[s + 1] == 's' && src[s + 2] == 'e' { return TK_KW_USE }
+        if b0 == 'r' && src[s + 1] == 'e' && src[s + 2] == 'f' { return TK_KW_REF }
+        if b0 == 'd' && src[s + 1] == 'y' && src[s + 2] == 'n' { return TK_KW_DYN }
+        return TK_IDENT
+    }
+    if n == 4 {
+        let w = src[s..e]
+        if b0 == 'e' {
+            if std.bytes.eq(w, b"else") { return TK_KW_ELSE }
+            if std.bytes.eq(w, b"enum") { return TK_KW_ENUM }
+        } else if b0 == 'i' && std.bytes.eq(w, b"impl") {
+            return TK_KW_IMPL
+        } else if b0 == 'l' && std.bytes.eq(w, b"loop") {
+            return TK_KW_LOOP
+        } else if b0 == 'm' && std.bytes.eq(w, b"move") {
+            return TK_KW_MOVE
+        } else if b0 == 's' && std.bytes.eq(w, b"self") {
+            return TK_KW_SELF
+        } else if b0 == 't' {
+            if std.bytes.eq(w, b"true") { return TK_KW_TRUE }
+            if std.bytes.eq(w, b"type") { return TK_KW_TYPE }
+        }
+        return TK_IDENT
+    }
+    if n == 5 {
+        let w = src[s..e]
+        if b0 == 'c' {
+            if std.bytes.eq(w, b"const") { return TK_KW_CONST }
+            if std.bytes.eq(w, b"crate") { return TK_KW_CRATE }
+        } else if b0 == 'w' {
+            if std.bytes.eq(w, b"while") { return TK_KW_WHILE }
+            if std.bytes.eq(w, b"where") { return TK_KW_WHERE }
+        } else if b0 == 'm' && std.bytes.eq(w, b"match") {
+            return TK_KW_MATCH
+        } else if b0 == 'f' && std.bytes.eq(w, b"false") {
+            return TK_KW_FALSE
+        } else if b0 == 't' && std.bytes.eq(w, b"trait") {
+            return TK_KW_TRAIT
+        } else if b0 == 'a' && std.bytes.eq(w, b"async") {
+            return TK_KW_ASYNC
+        } else if b0 == 'b' && std.bytes.eq(w, b"break") {
+            return TK_KW_BREAK
+        } else if b0 == 's' && std.bytes.eq(w, b"super") {
+            return TK_KW_SUPER
+        }
+        return TK_IDENT
+    }
+    if n == 6 {
+        let w = src[s..e]
+        if b0 == 'u' && std.bytes.eq(w, b"unsafe") { return TK_KW_UNSAFE }
+        if b0 == 's' {
+            if std.bytes.eq(w, b"struct") { return TK_KW_STRUCT }
+            if std.bytes.eq(w, b"static") { return TK_KW_STATIC }
+        } else if b0 == 'r' && std.bytes.eq(w, b"return") {
+            return TK_KW_RETURN
+        } else if b0 == 'e' && std.bytes.eq(w, b"extern") {
+            return TK_KW_EXTERN
+        }
+        return TK_IDENT
+    }
+    if n == 8 && b0 == 'c' && std.bytes.eq(src[s..e], b"continue") {
+        return TK_KW_CONTINUE
+    }
+    TK_IDENT
+}
+
+/// Checks 8 contiguous ASCII spaces (`0x20` * 8) in a single load.
+priv fn is_eight_spaces(src: [u8], i: u64) -> bool {
+    std.bytes.load_u64_le(src, i) == 0x2020202020202020u64
+}
+
+priv fn scan_quoted_string(src: [u8], open_quote: u64, n: u64) -> u64 {
+    let i = open_quote + 1
+    while i < n {
+        let pos = std.bytes.find_byte2(src, i, n, '"', '\\')
+        if pos >= n { return n }
+        if src[pos] == '"' { return pos + 1 }
+        // Escaped char: skip `\` and the escaped byte (if present).
+        i = if pos + 2 <= n { pos + 2 } else { n }
+    }
+    n
+}
+
+/// Checks for a Rust raw string starting at `hash_start` (with optional `r` before it already consumed).
+/// Returns `.Some(end_offset)` when a valid raw string opening is found, `.None` otherwise.
+priv fn try_scan_raw_string(src: [u8], hash_start: u64, n: u64) -> Option<u64> {
+    let p = hash_start
+    let hashes: u64 = 0
+    while p < n && src[p] == '#' {
+        hashes += 1
+        p += 1
+    }
+    if p >= n || src[p] != '"' { return .None }
+    let i = p + 1
+    while i < n {
+        let q = std.bytes.find_byte(src, i, n, '"')
+        if q >= n { return .Some(n) }
+        if hashes == 0 { return .Some(q + 1) }
+        if q + 1 + hashes <= n {
+            let matched = for k in 0u64..hashes {
+                if src[q + 1 + k] != '#' {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched { return .Some(q + 1 + hashes) }
+        }
+        i = q + 1
+    }
+    .Some(n)
+}
+
+priv fn scan_number(src: [u8], start: u64, n: u64) -> u64 {
+    let i = start + 1
+    if i < n && src[start] == '0' && (src[i] == 'x' || src[i] == 'X' || src[i] == 'b' || src[i] == 'B' || src[i] == 'o' || src[i] == 'O') {
+        i += 1
+        while i < n && (is_hex_digit(src[i]) || src[i] == '_') {
+            i += 1
+        }
+    } else {
+        while i < n && (is_ascii_digit(src[i]) || src[i] == '_') {
+            i += 1
+        }
+        if i + 1 < n && src[i] == '.' && is_ascii_digit(src[i + 1]) {
+            i += 1
+            while i < n && (is_ascii_digit(src[i]) || src[i] == '_') {
+                i += 1
+            }
+        }
+        if i < n && (src[i] == 'e' || src[i] == 'E') {
+            let exp_at = i + 1
+            if exp_at < n && (src[exp_at] == '+' || src[exp_at] == '-') {
+                exp_at += 1
+            }
+            if exp_at < n && is_ascii_digit(src[exp_at]) {
+                i = exp_at
+                while i < n && (is_ascii_digit(src[i]) || src[i] == '_') {
+                    i += 1
+                }
+            }
+        }
+    }
+    // Optional integer/float suffix like `u64`, `i32`, `f64`, `usize`.
+    if i < n && is_ident_start(src[i]) {
+        while i < n && is_ident_cont(src[i]) {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn push_tok(mut ts: TokenStream, kind: u8, s: u64, e: u64, flags: u8) {
+    if s > std.u32.MAX_U64 || e < s || (e - s) > std.u32.MAX_U64 { return }
+    ts.kinds.push(kind)
+    ts.starts.push(s.to_u32())
+    ts.lens.push((e - s).to_u32())
+    ts.flags.push(flags)
+}
+
+/// Lexes Rust source bytes `src` into a flat `TokenStream` with zero per-token heap strings.
+priv fn lex_rust(src: [u8]) -> TokenStream {
+    let n = src.len()
+    let est = (n / 5) + 16
+    let ts = new_token_stream(est)
+    let i: u64 = 0
+    let pending_safety = false
+    let pending_comment = false
+
+    while i < n {
+        // Fast skip of whitespace (8-space SWAR indentation path + scalar whitespace).
+        while i + 8 <= n && is_eight_spaces(src, i) {
+            i += 8
+        }
+        while i < n && is_ascii_ws(src[i]) {
+            i += 1
+        }
+        if i >= n { break }
+
+        let b0 = src[i]
+
+        // Line comment `//...`
+        if b0 == '/' && i + 1 < n && src[i + 1] == '/' {
+            let nl = std.bytes.find_byte(src, i + 2, n, '\n')
+            if comment_has_safety(src, i + 2, nl) {
+                pending_safety = true
+            }
+            pending_comment = true
+            i = if nl < n { nl + 1 } else { n }
+            continue
+        }
+
+        // Nested block comment `/* ... */`
+        if b0 == '/' && i + 1 < n && src[i + 1] == '*' {
+            let depth: u64 = 1
+            let p = i + 2
+            while p < n && depth > 0 {
+                let hit = std.bytes.find_byte2(src, p, n, '*', '/')
+                if hit >= n {
+                    p = n
+                    break
+                }
+                if src[hit] == '/' && hit + 1 < n && src[hit + 1] == '*' {
+                    depth += 1
+                    p = hit + 2
+                } else if src[hit] == '*' && hit + 1 < n && src[hit + 1] == '/' {
+                    depth -= 1
+                    p = hit + 2
+                } else {
+                    p = hit + 1
+                }
+            }
+            if comment_has_safety(src, i + 2, p) {
+                pending_safety = true
+            }
+            pending_comment = true
+            i = p
+            continue
+        }
+
+        let tok_flags: u8 = 0u8
+        if pending_safety { tok_flags = tok_flags | TF_SAFETY_BEFORE }
+        if pending_comment { tok_flags = tok_flags | TF_COMMENT_BEFORE }
+        pending_safety = false
+        pending_comment = false
+
+        // String literal `"..."`
+        if b0 == '"' {
+            let end = scan_quoted_string(src, i, n)
+            push_tok(mut ts, TK_STRING, i, end, tok_flags)
+            i = end
+            continue
+        }
+
+        // Raw strings `r"..."` / `r#"..."#`
+        if b0 == 'r' && i + 1 < n && (src[i + 1] == '"' || src[i + 1] == '#') {
+            if try_scan_raw_string(src, i + 1, n) is .Some(end) {
+                push_tok(mut ts, TK_STRING, i, end, tok_flags)
+                i = end
+                continue
+            }
+        }
+
+        // Byte or C strings / raw strings / byte char literals (`b"..."`, `br#"..."#`, `b'x'`, `c"..."`, `cr#"..."#`)
+        if (b0 == 'b' || b0 == 'c') && i + 1 < n {
+            let b1 = src[i + 1]
+            if b1 == '"' {
+                let end = scan_quoted_string(src, i + 1, n)
+                push_tok(mut ts, TK_STRING, i, end, tok_flags)
+                i = end
+                continue
+            }
+            if b1 == 'r' && i + 2 < n && (src[i + 2] == '"' || src[i + 2] == '#') {
+                if try_scan_raw_string(src, i + 2, n) is .Some(end) {
+                    push_tok(mut ts, TK_STRING, i, end, tok_flags)
+                    i = end
+                    continue
+                }
+            }
+            if b0 == 'b' && b1 == '\'' {
+                if i + 2 < n && src[i + 2] == '\\' {
+                    let q = std.bytes.find_byte2(src, i + 3, n, '\'', '\n')
+                    if q < n && src[q] == '\'' && q <= i + 12 {
+                        push_tok(mut ts, TK_CHAR, i, q + 1, tok_flags)
+                        i = q + 1
+                        continue
+                    }
+                } else if i + 3 < n && src[i + 3] == '\'' && src[i + 2] != '\n' {
+                    push_tok(mut ts, TK_CHAR, i, i + 4, tok_flags)
+                    i = i + 4
+                    continue
+                }
+            }
+        }
+
+        // Raw identifier `r#ident`
+        if b0 == 'r' && i + 2 < n && src[i + 1] == '#' && is_ident_start(src[i + 2]) {
+            let end = i + 3
+            while end < n && is_ident_cont(src[end]) {
+                end += 1
+            }
+            push_tok(mut ts, TK_IDENT, i, end, tok_flags)
+            i = end
+            continue
+        }
+
+        // Char literal vs lifetime (`'a` vs `'a'`)
+        if b0 == '\'' {
+            if i + 1 < n && src[i + 1] == '\\' {
+                let p = i + 2
+                if p < n { p += 1 }
+                let end_c = std.bytes.find_byte2(src, p, n, '\'', '\n')
+                if end_c < n && src[end_c] == '\'' && end_c <= i + 14 {
+                    push_tok(mut ts, TK_CHAR, i, end_c + 1, tok_flags)
+                    i = end_c + 1
+                    continue
+                }
+                push_tok(mut ts, TK_OTHER_OP, i, i + 1, tok_flags)
+                i += 1
+                continue
+            }
+            if i + 2 < n && src[i + 1] != '\'' && src[i + 1] != '\n' && src[i + 1] < 0x80u8 && src[i + 2] == '\'' {
+                push_tok(mut ts, TK_CHAR, i, i + 3, tok_flags)
+                i += 3
+                continue
+            }
+            if i + 1 < n && src[i + 1] >= 0x80u8 {
+                let step = (try std.bytes.utf8_step(src, i + 1)).ok() ?? (i + 2)
+                if step < n && src[step] == '\'' {
+                    push_tok(mut ts, TK_CHAR, i, step + 1, tok_flags)
+                    i = step + 1
+                    continue
+                }
+            }
+            if i + 1 < n && is_ident_start(src[i + 1]) {
+                let end = i + 2
+                while end < n && is_ident_cont(src[end]) {
+                    end += 1
+                }
+                push_tok(mut ts, TK_LIFETIME, i, end, tok_flags)
+                i = end
+                continue
+            }
+            push_tok(mut ts, TK_OTHER_OP, i, i + 1, tok_flags)
+            i += 1
+            continue
+        }
+
+        // Identifiers and keywords
+        if is_ident_start(b0) {
+            let end = i + 1
+            while end < n && is_ident_cont(src[end]) {
+                end += 1
+            }
+            let kw = classify_keyword(src, i, end)
+            push_tok(mut ts, kw, i, end, tok_flags)
+            i = end
+            continue
+        }
+
+        // Numbers
+        if is_ascii_digit(b0) {
+            let end = scan_number(src, i, n)
+            push_tok(mut ts, TK_NUMBER, i, end, tok_flags)
+            i = end
+            continue
+        }
+
+        // Single and multi-character punctuation
+        let b1: u8 = if i + 1 < n { src[i + 1] } else { 0u8 }
+        match b0 {
+            '{' => { push_tok(mut ts, TK_LBRACE, i, i + 1, tok_flags); i += 1 }
+            '}' => { push_tok(mut ts, TK_RBRACE, i, i + 1, tok_flags); i += 1 }
+            '(' => { push_tok(mut ts, TK_LPAREN, i, i + 1, tok_flags); i += 1 }
+            ')' => { push_tok(mut ts, TK_RPAREN, i, i + 1, tok_flags); i += 1 }
+            '[' => { push_tok(mut ts, TK_LBRACK, i, i + 1, tok_flags); i += 1 }
+            ']' => { push_tok(mut ts, TK_RBRACK, i, i + 1, tok_flags); i += 1 }
+            ';' => { push_tok(mut ts, TK_SEMI, i, i + 1, tok_flags); i += 1 }
+            ',' => { push_tok(mut ts, TK_COMMA, i, i + 1, tok_flags); i += 1 }
+            '#' => { push_tok(mut ts, TK_HASH, i, i + 1, tok_flags); i += 1 }
+            '@' => { push_tok(mut ts, TK_AT, i, i + 1, tok_flags); i += 1 }
+            '?' => { push_tok(mut ts, TK_QUESTION, i, i + 1, tok_flags); i += 1 }
+            ':' => {
+                if b1 == ':' {
+                    push_tok(mut ts, TK_COLON2, i, i + 2, tok_flags)
+                    i += 2
+                } else {
+                    push_tok(mut ts, TK_COLON, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '.' => {
+                if b1 == '.' {
+                    let end = if i + 2 < n && (src[i + 2] == '=' || src[i + 2] == '.') { i + 3 } else { i + 2 }
+                    push_tok(mut ts, TK_DOT2, i, end, tok_flags)
+                    i = end
+                } else {
+                    push_tok(mut ts, TK_DOT, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '=' => {
+                if b1 == '=' {
+                    push_tok(mut ts, TK_EQ2, i, i + 2, tok_flags)
+                    i += 2
+                } else if b1 == '>' {
+                    push_tok(mut ts, TK_FAT_ARROW, i, i + 2, tok_flags)
+                    i += 2
+                } else {
+                    push_tok(mut ts, TK_EQ, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '!' => {
+                if b1 == '=' {
+                    push_tok(mut ts, TK_NE, i, i + 2, tok_flags)
+                    i += 2
+                } else {
+                    push_tok(mut ts, TK_BANG, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '<' => {
+                if b1 == '=' {
+                    push_tok(mut ts, TK_LE, i, i + 2, tok_flags)
+                    i += 2
+                } else if b1 == '<' {
+                    let end = if i + 2 < n && src[i + 2] == '=' { i + 3 } else { i + 2 }
+                    push_tok(mut ts, TK_OTHER_OP, i, end, tok_flags)
+                    i = end
+                } else {
+                    push_tok(mut ts, TK_LT, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '>' => {
+                if b1 == '=' {
+                    push_tok(mut ts, TK_GE, i, i + 2, tok_flags)
+                    i += 2
+                } else if b1 == '>' {
+                    let end = if i + 2 < n && src[i + 2] == '=' { i + 3 } else { i + 2 }
+                    push_tok(mut ts, TK_OTHER_OP, i, end, tok_flags)
+                    i = end
+                } else {
+                    push_tok(mut ts, TK_GT, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '&' => {
+                if b1 == '&' {
+                    push_tok(mut ts, TK_AMP2, i, i + 2, tok_flags)
+                    i += 2
+                } else if b1 == '=' {
+                    push_tok(mut ts, TK_OTHER_OP, i, i + 2, tok_flags)
+                    i += 2
+                } else {
+                    push_tok(mut ts, TK_AMP, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '|' => {
+                if b1 == '|' {
+                    push_tok(mut ts, TK_PIPE2, i, i + 2, tok_flags)
+                    i += 2
+                } else if b1 == '=' {
+                    push_tok(mut ts, TK_OTHER_OP, i, i + 2, tok_flags)
+                    i += 2
+                } else {
+                    push_tok(mut ts, TK_PIPE, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '-' => {
+                if b1 == '>' {
+                    push_tok(mut ts, TK_ARROW, i, i + 2, tok_flags)
+                    i += 2
+                } else if b1 == '=' {
+                    push_tok(mut ts, TK_OTHER_OP, i, i + 2, tok_flags)
+                    i += 2
+                } else {
+                    push_tok(mut ts, TK_OTHER_OP, i, i + 1, tok_flags)
+                    i += 1
+                }
+            }
+            '+' | '*' | '/' | '%' | '^' => {
+                let end = if b1 == '=' { i + 2 } else { i + 1 }
+                push_tok(mut ts, TK_OTHER_OP, i, end, tok_flags)
+                i = end
+            }
+            _ => {
+                push_tok(mut ts, TK_OTHER_OP, i, i + 1, tok_flags)
+                i += 1
+            }
+        }
+    }
+
+    ts
+}

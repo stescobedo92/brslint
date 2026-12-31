@@ -1,0 +1,249 @@
+namespace brslint
+
+pub const RULE_UNSAFE_SAFETY: u8 = 0u8
+pub const RULE_UNWRAP_PROD: u8 = 1u8
+pub const RULE_DBG_MACRO: u8 = 2u8
+pub const RULE_TODO_MACRO: u8 = 3u8
+pub const RULE_BOOL_CMP: u8 = 4u8
+pub const RULE_REDUNDANT_CLONE: u8 = 5u8
+pub const RULE_SELF_CMP: u8 = 6u8
+pub const RULE_EMPTY_BLOCK: u8 = 7u8
+pub const RULE_PRINTLN_LIB: u8 = 8u8
+pub const RULE_NAMING: u8 = 9u8
+pub const RULE_NEEDLESS_RETURN: u8 = 10u8
+pub const RULE_DOUBLE_NEG: u8 = 11u8
+pub const RULE_COUNT: u8 = 12u8
+pub const ALL_RULES_MASK: u32 = 4095u32
+
+@derive(cli.Command)
+@cli.Command(
+    name: "brslint",
+    version: "0.1.0",
+    about: "Extremely fast Rust linter written 100% in Blood",
+)
+pub struct CliArgs {
+    @cli.Command(positional: true, value_name: "PATH", help: "Rust files or directories to lint (default: .)")
+    pub paths: Vec<str> = []
+
+    @cli.Command(long: "json", help: "Output diagnostics and stats as JSON")
+    pub json: bool = false
+
+    @cli.Command(long: "fix", help: "Apply safe automatic fixes atomically")
+    pub fix: bool = false
+
+    @cli.Command(long: "stats", help: "Report throughput statistics (files/s, lines/s, MB/s)")
+    pub stats: bool = false
+
+    @cli.Command(short: "D", long: "deny-warnings", help: "Exit with code 1 when any diagnostics are found")
+    pub deny_warnings: bool = false
+
+    @cli.Command(long: "no-gitignore", help: "Disable .gitignore filtering during traversal")
+    pub no_gitignore: bool = false
+
+    @cli.Command(long: "select", delimiter: ",", value_name: "RULES", help: "Enable only listed rules (codes or names)")
+    pub select: Vec<str> = []
+
+    @cli.Command(long: "ignore", delimiter: ",", value_name: "RULES", help: "Disable listed rules (codes or names)")
+    pub ignore: Vec<str> = []
+}
+
+priv fn rule_bit(id: u8) -> u32 {
+    if id >= RULE_COUNT { return 0u32 }
+    1u32 << id.to_u32()
+}
+
+priv fn rule_enabled(mask: u32, id: u8) -> bool {
+    (mask & rule_bit(id)) != 0u32
+}
+
+priv fn rule_code(id: u8) -> str {
+    match id {
+        0u8 => "R001"
+        1u8 => "R002"
+        2u8 => "R003"
+        3u8 => "R004"
+        4u8 => "R005"
+        5u8 => "R006"
+        6u8 => "R007"
+        7u8 => "R008"
+        8u8 => "R009"
+        9u8 => "R010"
+        10u8 => "R011"
+        11u8 => "R012"
+        _ => "R000"
+    }
+}
+
+priv fn rule_name(id: u8) -> str {
+    match id {
+        0u8 => "unsafe-missing-safety"
+        1u8 => "unwrap-in-prod"
+        2u8 => "dbg-macro"
+        3u8 => "todo-macro"
+        4u8 => "redundant-bool-cmp"
+        5u8 => "redundant-clone"
+        6u8 => "self-comparison"
+        7u8 => "empty-block"
+        8u8 => "println-in-lib"
+        9u8 => "naming-convention"
+        10u8 => "needless-return"
+        11u8 => "double-negation"
+        _ => "unknown"
+    }
+}
+
+priv fn bytes_eq_ascii_ci(raw: [u8], lit: str) -> bool {
+    raw.len() == lit.len() && std.bytes.eq_ignore_ascii_case(raw, 0u64, raw.len(), lit)
+}
+
+priv fn trim_ascii_bytes(raw: [u8]) -> [u8] {
+    let s: u64 = 0
+    let e: u64 = raw.len()
+    while s < e && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n') {
+        s += 1
+    }
+    while e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n') {
+        e -= 1
+    }
+    raw[s..e]
+}
+
+priv fn resolve_rule_id_bytes(raw_in: [u8]) -> Option<u8> {
+    let raw = trim_ascii_bytes(raw_in)
+    if raw.len() == 0 { return .None }
+    if bytes_eq_ascii_ci(raw, "r001")
+        || bytes_eq_ascii_ci(raw, "unsafe-missing-safety")
+        || bytes_eq_ascii_ci(raw, "unsafe_missing_safety")
+        || bytes_eq_ascii_ci(raw, "clippy::undocumented_unsafe_blocks")
+        || bytes_eq_ascii_ci(raw, "undocumented_unsafe_blocks")
+    {
+        return .Some(RULE_UNSAFE_SAFETY)
+    }
+    if bytes_eq_ascii_ci(raw, "r002")
+        || bytes_eq_ascii_ci(raw, "unwrap-in-prod")
+        || bytes_eq_ascii_ci(raw, "unwrap_in_prod")
+        || bytes_eq_ascii_ci(raw, "clippy::unwrap_used")
+        || bytes_eq_ascii_ci(raw, "unwrap_used")
+    {
+        return .Some(RULE_UNWRAP_PROD)
+    }
+    if bytes_eq_ascii_ci(raw, "r003")
+        || bytes_eq_ascii_ci(raw, "dbg-macro")
+        || bytes_eq_ascii_ci(raw, "dbg_macro")
+        || bytes_eq_ascii_ci(raw, "clippy::dbg_macro")
+    {
+        return .Some(RULE_DBG_MACRO)
+    }
+    if bytes_eq_ascii_ci(raw, "r004")
+        || bytes_eq_ascii_ci(raw, "todo-macro")
+        || bytes_eq_ascii_ci(raw, "todo_macro")
+        || bytes_eq_ascii_ci(raw, "clippy::todo")
+        || bytes_eq_ascii_ci(raw, "clippy::unimplemented")
+        || bytes_eq_ascii_ci(raw, "todo")
+        || bytes_eq_ascii_ci(raw, "unimplemented")
+    {
+        return .Some(RULE_TODO_MACRO)
+    }
+    if bytes_eq_ascii_ci(raw, "r005")
+        || bytes_eq_ascii_ci(raw, "redundant-bool-cmp")
+        || bytes_eq_ascii_ci(raw, "redundant_bool_cmp")
+        || bytes_eq_ascii_ci(raw, "clippy::bool_comparison")
+        || bytes_eq_ascii_ci(raw, "bool_comparison")
+    {
+        return .Some(RULE_BOOL_CMP)
+    }
+    if bytes_eq_ascii_ci(raw, "r006")
+        || bytes_eq_ascii_ci(raw, "redundant-clone")
+        || bytes_eq_ascii_ci(raw, "redundant_clone")
+        || bytes_eq_ascii_ci(raw, "clippy::clone_on_copy")
+        || bytes_eq_ascii_ci(raw, "clone_on_copy")
+        || bytes_eq_ascii_ci(raw, "clippy::redundant_clone")
+    {
+        return .Some(RULE_REDUNDANT_CLONE)
+    }
+    if bytes_eq_ascii_ci(raw, "r007")
+        || bytes_eq_ascii_ci(raw, "self-comparison")
+        || bytes_eq_ascii_ci(raw, "self_comparison")
+        || bytes_eq_ascii_ci(raw, "clippy::eq_op")
+        || bytes_eq_ascii_ci(raw, "eq_op")
+    {
+        return .Some(RULE_SELF_CMP)
+    }
+    if bytes_eq_ascii_ci(raw, "r008")
+        || bytes_eq_ascii_ci(raw, "empty-block")
+        || bytes_eq_ascii_ci(raw, "empty_block")
+        || bytes_eq_ascii_ci(raw, "clippy::empty_loop")
+        || bytes_eq_ascii_ci(raw, "empty_loop")
+    {
+        return .Some(RULE_EMPTY_BLOCK)
+    }
+    if bytes_eq_ascii_ci(raw, "r009")
+        || bytes_eq_ascii_ci(raw, "println-in-lib")
+        || bytes_eq_ascii_ci(raw, "println_in_lib")
+        || bytes_eq_ascii_ci(raw, "clippy::print_stdout")
+        || bytes_eq_ascii_ci(raw, "clippy::print_stderr")
+        || bytes_eq_ascii_ci(raw, "print_stdout")
+        || bytes_eq_ascii_ci(raw, "print_stderr")
+    {
+        return .Some(RULE_PRINTLN_LIB)
+    }
+    if bytes_eq_ascii_ci(raw, "r010")
+        || bytes_eq_ascii_ci(raw, "naming-convention")
+        || bytes_eq_ascii_ci(raw, "naming_convention")
+        || bytes_eq_ascii_ci(raw, "non_snake_case")
+        || bytes_eq_ascii_ci(raw, "non_camel_case_types")
+        || bytes_eq_ascii_ci(raw, "non_upper_case_globals")
+    {
+        return .Some(RULE_NAMING)
+    }
+    if bytes_eq_ascii_ci(raw, "r011")
+        || bytes_eq_ascii_ci(raw, "needless-return")
+        || bytes_eq_ascii_ci(raw, "needless_return")
+        || bytes_eq_ascii_ci(raw, "clippy::needless_return")
+    {
+        return .Some(RULE_NEEDLESS_RETURN)
+    }
+    if bytes_eq_ascii_ci(raw, "r012")
+        || bytes_eq_ascii_ci(raw, "double-negation")
+        || bytes_eq_ascii_ci(raw, "double_negation")
+    {
+        return .Some(RULE_DOUBLE_NEG)
+    }
+    .None
+}
+
+priv fn build_rule_mask(select: [str], ignore: [str]) -> Result<u32, str> {
+    let mask = if select.len() == 0 {
+        ALL_RULES_MASK
+    } else {
+        let m: u32 = 0u32
+        for item in select {
+            for part in item.split(",") {
+                let trimmed = part.trim_view()
+                if trimmed == "" { continue }
+                if bytes_eq_ascii_ci(trimmed, "all") {
+                    m = m | ALL_RULES_MASK
+                } else if resolve_rule_id_bytes(trimmed) is .Some(id) {
+                    m = m | rule_bit(id)
+                } else {
+                    return .Err("unknown rule in --select: $trimmed")
+                }
+            }
+        }
+        m
+    }
+    for item in ignore {
+        for part in item.split(",") {
+            let trimmed = part.trim_view()
+            if trimmed == "" { continue }
+            if bytes_eq_ascii_ci(trimmed, "all") {
+                mask = 0u32
+            } else if resolve_rule_id_bytes(trimmed) is .Some(id) {
+                mask = mask & (ALL_RULES_MASK ^ rule_bit(id))
+            } else {
+                return .Err("unknown rule in --ignore: $trimmed")
+            }
+        }
+    }
+    .Ok(mask)
+}

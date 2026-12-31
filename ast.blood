@@ -1,0 +1,113 @@
+namespace brslint
+
+pub const NODE_NONE: u32 = 4294967295u32
+
+pub const NK_ROOT: u8 = 0u8
+pub const NK_MOD: u8 = 1u8
+pub const NK_FN: u8 = 2u8
+pub const NK_TYPE_DECL: u8 = 3u8
+pub const NK_VARIANT: u8 = 4u8
+pub const NK_CONST_DECL: u8 = 5u8
+pub const NK_IMPL: u8 = 6u8
+pub const NK_EXTERN_BLOCK: u8 = 7u8
+pub const NK_BLOCK: u8 = 8u8
+pub const NK_RETURN: u8 = 9u8
+pub const NK_MACRO_CALL: u8 = 10u8
+pub const NK_METHOD_CALL: u8 = 11u8
+pub const NK_CALL: u8 = 12u8
+pub const NK_BINARY: u8 = 13u8
+pub const NK_UNARY: u8 = 14u8
+pub const NK_PAREN: u8 = 15u8
+pub const NK_LITERAL: u8 = 16u8
+pub const NK_EXPR_STMT: u8 = 17u8
+pub const NK_PATH_OR_ATOM: u8 = 18u8
+
+// Node bitflags (`AstNode.flags: u16`)
+pub const NF_UNSAFE: u16 = 1u16
+pub const NF_HAS_SAFETY: u16 = 2u16
+pub const NF_IN_TEST: u16 = 4u16
+pub const NF_IN_EXTERN: u16 = 8u16
+pub const NF_REPR_C: u16 = 16u16
+pub const NF_CTRL_BLOCK: u16 = 32u16
+pub const NF_EMPTY_NO_COMMENT: u16 = 64u16
+pub const NF_HAS_RET_TYPE: u16 = 128u16
+pub const NF_HAS_SEMI: u16 = 256u16
+pub const NF_SINGLE_ARG: u16 = 512u16
+pub const NF_PURE_PLACE: u16 = 1024u16
+pub const NF_IS_SIMPLE_EXPR: u16 = 2048u16
+pub const NF_IS_REF_EXPR: u16 = 4096u16
+
+// Literal subkinds (`AstNode.extra` for `NK_LITERAL`)
+pub const LIT_PRIMITIVE: u32 = 0u32
+pub const LIT_BOOL_TRUE: u32 = 1u32
+pub const LIT_BOOL_FALSE: u32 = 2u32
+
+// Type decl subkinds (`AstNode.extra` for `NK_TYPE_DECL`)
+pub const TY_STRUCT: u32 = 0u32
+pub const TY_ENUM: u32 = 1u32
+pub const TY_TRAIT: u32 = 2u32
+
+@derive(Copy)
+pub struct AstNode {
+    pub kind: u8,
+    pub flags: u16,
+    pub tok_start: u32,
+    pub tok_end: u32,
+    pub name_tok: u32,
+    pub lhs: u32,
+    pub rhs: u32,
+    pub extra: u32,
+    pub args_start: u32,
+    pub args_len: u32,
+    pub allow_mask: u32,
+    pub deny_mask: u32,
+}
+
+pub struct AstArena {
+    pub nodes: Vec<AstNode>,
+    pub children: Vec<u32>,
+    pub root: u32,
+}
+
+priv fn new_ast_arena(est_nodes: u64) -> AstArena {
+    AstArena {
+        nodes: Vec.with_capacity(est_nodes),
+        children: Vec.with_capacity(est_nodes / 2 + 8),
+        root: NODE_NONE,
+    }
+}
+
+priv fn alloc_node(mut a: AstArena, node: AstNode) -> u32 {
+    let id = a.nodes.len()
+    a.nodes.push(node)
+    id.to_u32()
+}
+
+priv fn make_node(kind: u8, tok_start: u32, tok_end: u32) -> AstNode {
+    AstNode {
+        kind,
+        flags: 0u16,
+        tok_start,
+        tok_end,
+        name_tok: 0u32,
+        lhs: NODE_NONE,
+        rhs: NODE_NONE,
+        extra: 0u32,
+        args_start: 0u32,
+        args_len: 0u32,
+        allow_mask: 0u32,
+        deny_mask: 0u32,
+    }
+}
+
+priv fn push_children_slice(mut a: AstArena, ids: [u32]) -> (u32, u32) {
+    let start = a.children.len().to_u32()
+    for id in ids {
+        a.children.push(id)
+    }
+    (start, ids.len().to_u32())
+}
+
+priv fn node_has_flag(n: AstNode, flag: u16) -> bool {
+    (n.flags & flag) != 0u16
+}

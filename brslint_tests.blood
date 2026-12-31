@@ -1,0 +1,259 @@
+namespace brslint
+
+priv fn has_rule(findings: [RawFinding], rule_id: u8) -> bool {
+    for f in findings {
+        if f.rule_id == rule_id { return true }
+    }
+    false
+}
+
+priv fn count_rule(findings: [RawFinding], rule_id: u8) -> u64 {
+    let c: u64 = 0
+    for f in findings {
+        if f.rule_id == rule_id { c += 1 }
+    }
+    c
+}
+
+test "R001 unsafe missing safety and valid safety docs" {
+    let bad = "pub unsafe fn danger(p: *const u8) -> u8 { *p }\nfn f() { unsafe { let _ = 1; } }\nunsafe impl Send for Foo {}\n"
+    let (f_bad, _) = lint_bytes(bad, false, false, ALL_RULES_MASK)
+    assert count_rule(f_bad, RULE_UNSAFE_SAFETY) == 3
+
+    let good = "/// # Safety\n/// Pointer must be valid.\n#[inline]\npub unsafe fn ok(p: *const u8) -> u8 { *p }\nfn g() {\n    // SAFETY: invariant holds\n    unsafe { let _ = 1; }\n    // SAFETY: bounds checked\n    let _v = unsafe { *p };\n}\n// SAFETY: Foo is thread-safe\nunsafe impl Send for Foo {}\n"
+    let (f_good, _) = lint_bytes(good, false, false, ALL_RULES_MASK)
+    assert count_rule(f_good, RULE_UNSAFE_SAFETY) == 0
+}
+
+test "R002 unwrap in prod vs test attributes" {
+    let src = "fn prod(x: Option<u32>) -> u32 { x.unwrap() }\n#[test]\nfn unit_ok() { let _ = Some(1).unwrap(); }\n#[cfg(test)]\nmod tests {\n    fn helper() { let _ = Some(2).unwrap(); }\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_UNWRAP_PROD) == 1
+}
+
+test "R003 dbg macro detection and safe autofix" {
+    let src = "fn calc(a: u32, b: u32) -> u32 {\n    let x = dbg!(a + b) * 2;\n    dbg!(x)\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_DBG_MACRO) == 2
+    let (patched, applied) = apply_fixes_to_bytes(src, findings)
+    assert applied == 2
+    assert patched.to_str()? == "fn calc(a: u32, b: u32) -> u32 {\n    let x = (a + b) * 2;\n    x\n}\n"
+}
+
+test "R004 todo and unimplemented outside tests" {
+    let src = "fn a() { todo!(); }\nfn b() { unimplemented!(\"later\"); }\n#[test]\nfn t() { todo!(); }\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_TODO_MACRO) == 2
+}
+
+test "R005 redundant bool comparison and autofix" {
+    let src = "fn check(a: bool, b: bool) -> bool {\n    if a == true && b != false && (a || b) == false {\n        false == a\n    } else {\n        true != b\n    }\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_BOOL_CMP) == 5
+    let (patched, applied) = apply_fixes_to_bytes(src, findings)
+    assert applied == 5
+    let txt = patched.to_str()?
+    assert txt.contains("if a && b && !(a || b)")
+    assert txt.contains("!a")
+    assert txt.contains("!b")
+
+    let (f2, _) = lint_bytes("fn g(x: bool) -> bool { false != x }\n", false, false, ALL_RULES_MASK)
+    let (p2, a2) = apply_fixes_to_bytes("fn g(x: bool) -> bool { false != x }\n", f2)
+    assert a2 == 1
+    assert p2.to_str()? == "fn g(x: bool) -> bool { x }\n"
+}
+
+test "R006 redundant clone on literals and refs with autofix" {
+    let src = "fn f(x: &str) {\n    let _a = 42.clone();\n    let _b = true.clone();\n    let _c = (&x).clone();\n    let _d = x.to_owned().clone();\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_REDUNDANT_CLONE) == 3
+    let (patched, applied) = apply_fixes_to_bytes(src, findings)
+    assert applied == 3
+    let txt = patched.to_str()?
+    assert txt.contains("let _a = 42;")
+    assert txt.contains("let _b = true;")
+    assert txt.contains("let _c = (&x);")
+    assert txt.contains("x.to_owned().clone()")
+}
+
+test "R007 self comparison ignores calls" {
+    let src = "fn cmp(x: i32, arr: &[i32]) -> bool {\n    let a = x == x;\n    let b = arr[0] != arr[0];\n    let c = next() == next();\n    a || b || c\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_SELF_CMP) == 2
+}
+
+test "R008 empty block flags bare blocks but allows commented ones" {
+    let src = "fn f(ok: bool) {\n    if ok {}\n    if !ok {\n        // intentional\n    }\n    loop {}\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_EMPTY_BLOCK) == 2
+}
+
+test "R009 println in lib vs bin and tests" {
+    let src = "pub fn log_it() { println!(\"hi\"); eprintln!(\"err\"); }\n#[test]\nfn t() { println!(\"ok\"); }\n"
+    let (f_lib, _) = lint_bytes(src, true, false, ALL_RULES_MASK)
+    assert count_rule(f_lib, RULE_PRINTLN_LIB) == 2
+    let (f_bin, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(f_bin, RULE_PRINTLN_LIB) == 0
+}
+
+test "R010 naming convention respects extern and repr(C)" {
+    let src = "mod BadMod {}\nfn BadFn() {}\nstruct bad_struct { x: i32 }\nenum Bad_Enum { bad_variant }\nconst badConst: u32 = 1;\nconst _: () = ();\n#[repr(C)]\nstruct c_struct { x: i32 }\nextern \"C\" {\n    fn C_Func();\n    static c_global: i32;\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_NAMING) == 6
+}
+
+test "R011 needless return only flags tail of fn body and autofixes" {
+    let src = "fn early(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    return x + 1;\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_NEEDLESS_RETURN) == 1
+    let (patched, applied) = apply_fixes_to_bytes(src, findings)
+    assert applied == 1
+    assert patched.to_str()? == "fn early(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x + 1\n}\n"
+}
+
+test "R012 double negation" {
+    let src = "fn f(x: bool) -> bool { !!x }\n"
+    let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
+    assert count_rule(findings, RULE_DOUBLE_NEG) == 1
+}
+
+test "false positive immunity for strings, nested comments, lifetimes, and allow attributes" {
+    let src = "#![allow(R002)]\n/* /* dbg!(1); x.unwrap(); unsafe { } */ */\nfn clean<'a, 'b>(s: &'a str) -> &'a str {\n    let _raw = r#\"unsafe { x.unwrap(); dbg!(1); todo!(); !!y }\"#;\n    let _b = b\"x.unwrap()\";\n    let _c = 'z';\n    #[allow(clippy::dbg_macro)]\n    let _d = dbg!(s);\n    let _u = Some(1).unwrap();\n    s\n}\n"
+    let (findings, _) = lint_bytes(src, true, false, ALL_RULES_MASK)
+    assert findings.len() == 0
+}
+
+test "end-to-end MemFs discovery, target/gitignore pruning, json, stats, and fix" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/target/debug")?
+        std.sys.Fs.make_dir_all("/repo/ignored_dir")?
+        std.sys.write_text("/repo/.gitignore", "ignored_dir/\n*_gen.rs\n")?
+        std.sys.write_text("/repo/target/debug/bad.rs", "fn bad() { x.unwrap(); }\n")?
+        std.sys.write_text("/repo/ignored_dir/bad.rs", "fn bad() { x.unwrap(); }\n")?
+        std.sys.write_text("/repo/src/foo_gen.rs", "fn bad() { x.unwrap(); }\n")?
+        std.sys.write_text("/repo/src/lib.rs", "pub fn ok(x: bool) -> bool {\n    let y = dbg!(x == true);\n    println!(\"hi\");\n    return y;\n}\n")?
+
+        let args_json = CliArgs {
+            paths: ["/repo"],
+            json: true,
+            fix: false,
+            stats: true,
+            deny_warnings: true,
+            no_gitignore: false,
+            select: [],
+            ignore: [],
+        }
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        let rc = run_lint_pipeline(args_json)
+        assert rc == 1u8
+        let raw_json = std.sys.Stdio.Capture.stdout_text()?
+        let rep = std.json.decode<JsonReport>(raw_json)?
+        assert rep.total_diagnostics == 4
+        assert rep.stats is .Some(_)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let args_fix = CliArgs {
+            paths: ["/repo"],
+            json: false,
+            fix: true,
+            stats: true,
+            deny_warnings: false,
+            no_gitignore: false,
+            select: ["R003,R005,R011"],
+            ignore: [],
+        }
+        let rc2 = run_lint_pipeline(args_fix)
+        assert rc2 == 0u8
+        let fixed_lib = std.sys.Fs.read_text("/repo/src/lib.rs")?
+        assert !fixed_lib.contains("dbg!")
+        assert !fixed_lib.contains("== true")
+        assert !fixed_lib.contains("return y;")
+        let out_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert out_txt.contains("fix(es) applied")
+        assert out_txt.contains("stats:")
+    }
+}
+
+test "end-to-end host NTFS mmap, multi-file par_map_dynamic, and atomic fix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("brslint_host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src_dir = tmp.join("src")?
+        std.sys.Fs.make_dir_all(src_dir)?
+        let f1 = tmp.join("src/lib.rs")?
+        let f2 = tmp.join("src/helper.rs")?
+        std.sys.write_text(f1, "pub fn one(x: bool) -> bool {\n    let y = dbg!(x == true);\n    let _c = 42.clone();\n    return y;\n}\n")?
+        std.sys.write_text(f2, "pub fn two(a: bool) -> bool {\n    return a != false;\n}\n")?
+
+        let root = tmp.path()
+        let args_check = CliArgs {
+            paths: [root.clone()],
+            json: true,
+            fix: false,
+            stats: true,
+            deny_warnings: true,
+            no_gitignore: false,
+            select: [],
+            ignore: [],
+        }
+        let rc1 = run_lint_pipeline(args_check)
+        assert rc1 == 1u8
+        let rep1 = std.json.decode<JsonReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep1.total_diagnostics == 6
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let args_fix = CliArgs {
+            paths: [root],
+            json: true,
+            fix: true,
+            stats: true,
+            deny_warnings: true,
+            no_gitignore: false,
+            select: [],
+            ignore: [],
+        }
+        let rc2 = run_lint_pipeline(args_fix)
+        assert rc2 == 0u8
+        let rep2 = std.json.decode<JsonReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep2.total_diagnostics == 0
+        assert rep2.fixes_applied == 6
+
+        let fixed1 = std.sys.Fs.read_text(f1)?
+        assert !fixed1.contains("dbg!")
+        assert !fixed1.contains("== true")
+        assert !fixed1.contains(".clone()")
+        assert !fixed1.contains("return ")
+
+        let fixed2 = std.sys.Fs.read_text(f2)?
+        assert !fixed2.contains("!= false")
+        assert !fixed2.contains("return ")
+    }
+}
+
+test "fuzz lexer and parser never trap on arbitrary bytes" (seed: u64, mut random: std.Tape) {
+    let raw = random.bytes(192)
+    let (findings, lines) = lint_bytes(raw, true, false, ALL_RULES_MASK)
+    let _ = apply_fixes_to_bytes(raw, findings)
+    assert lines <= raw.len() + 1
+}
+
+test "fuzz structured Rust token soup never traps" (seed: u64, mut random: std.Tape) {
+    let frags: [str; 16] = [
+        "fn ", "unsafe ", "{ ", "} ", "( ", ") ", "dbg!(", ".unwrap()",
+        "return ", ";\n", "// SAFETY: ok\n", "/* /* nested */ */", "r#\"raw\"#",
+        "'a ", "== true ", "!!",
+    ]
+    let s = std.bytes.Bytes.with_capacity(256)
+    let steps = random.pick(40)
+    for _ in 0u64..steps {
+        let idx = random.pick(16)
+        s.push_str(frags[idx])
+    }
+    let (findings, _) = lint_bytes(s.view_of(), true, false, ALL_RULES_MASK)
+    let (patched, applied) = apply_fixes_to_bytes(s.view_of(), findings)
+    assert applied <= findings.len()
+    if applied > 0 {
+        assert patched.len() > 0 || s.len() > 0
+    }
+}

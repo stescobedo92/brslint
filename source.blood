@@ -1,0 +1,159 @@
+namespace brslint
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u32,
+    pub len: u32,
+}
+
+@derive(Eq)
+pub struct FixEdit {
+    pub start: u32,
+    pub end: u32,
+    pub replacement: str,
+}
+
+pub struct RawFinding {
+    pub rule_id: u8,
+    pub span: Span,
+    pub message: str,
+    pub help: str,
+    pub fix: Option<FixEdit> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    pub file: str,
+    pub code: str,
+    pub rule: str,
+    pub severity: str,
+    pub line: u32,
+    pub column: u32,
+    pub end_column: u32,
+    pub message: str,
+    pub help: str,
+    pub snippet: str,
+    pub fixable: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JsonStats {
+    pub files: u64,
+    pub files_with_findings: u64,
+    pub lines: u64,
+    pub bytes: u64,
+    pub diagnostics: u64,
+    pub fixes_applied: u64,
+    pub elapsed_ns: u64,
+    pub files_per_sec: u64,
+    pub lines_per_sec: u64,
+    pub mb_per_sec_x100: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JsonReport {
+    pub schema_version: u32 = 1u32,
+    pub total_diagnostics: u64,
+    pub fixes_applied: u64,
+    pub diagnostics: Vec<Diagnostic>,
+    pub errors: Vec<str>,
+    pub stats: Option<JsonStats> = .None,
+}
+
+pub struct LineIndex {
+    pub starts: Vec<u32>,
+}
+
+/// Counts lines in `src` without building a line offset table.
+priv fn count_lines_fast(src: [u8]) -> u64 {
+    let n = src.len()
+    if n == 0 { return 0 }
+    let nl = std.bytes.count_byte(src, '\n')
+    if src[n - 1] == '\n' { nl } else { nl + 1 }
+}
+
+/// Builds a line-start offset index lazily (only called for files with diagnostics).
+priv fn build_line_index(src: [u8]) -> LineIndex {
+    let n = src.len()
+    let starts: Vec<u32> = Vec.with_capacity(64)
+    starts.push(0u32)
+    let at: u64 = 0
+    while at < n {
+        let pos = std.bytes.find_byte(src, at, n, '\n')
+        if pos >= n { break }
+        let next = pos + 1
+        if next <= n && next <= std.u32.MAX_U64 {
+            starts.push(next.to_u32())
+        }
+        at = next
+    }
+    LineIndex { starts }
+}
+
+priv fn line_of_offset(idx: LineIndex, offset: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = idx.starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn resolve_line_col(idx: LineIndex, src: [u8], span: Span) -> (u32, u32, u32, str) {
+    let n = src.len()
+    if n == 0 {
+        return (1u32, 1u32, 2u32, "")
+    }
+    let clamped_start = if span.start.to_u64() > n { n.to_u32() } else { span.start }
+    let li = line_of_offset(idx, clamped_start)
+    let line_start = idx.starts[li].to_u64()
+    let raw_end = if li + 1 < idx.starts.len() {
+        let next_start = idx.starts[li + 1].to_u64()
+        if next_start > line_start && src[next_start - 1] == '\n' { next_start - 1 } else { next_start }
+    } else {
+        n
+    }
+    let line_end = if raw_end > line_start && src[raw_end - 1] == '\r' { raw_end - 1 } else { raw_end }
+    let col_u64 = if clamped_start.to_u64() >= line_start { clamped_start.to_u64() - line_start + 1 } else { 1 }
+    let span_end_u64 = clamped_start.to_u64() + span.len.to_u64()
+    let clamped_end_u64 = if span_end_u64 > line_end { line_end } else { span_end_u64 }
+    let end_col_u64 = if clamped_end_u64 > clamped_start.to_u64() {
+        col_u64 + (clamped_end_u64 - clamped_start.to_u64())
+    } else {
+        col_u64 + 1
+    }
+    let snippet = if line_end > line_start {
+        std.text.from_utf8_lossy(src[line_start..line_end])
+    } else {
+        ""
+    }
+    ((li + 1).to_u32(), col_u64.to_u32(), end_col_u64.to_u32(), snippet)
+}
+
+priv fn materialize_diagnostics(file: str, src: [u8], findings: [RawFinding]) -> Vec<Diagnostic> {
+    if findings.len() == 0 { return [] }
+    let idx = build_line_index(src)
+    let out: Vec<Diagnostic> = Vec.with_capacity(findings.len())
+    for f in findings {
+        let (line, col, end_col, snippet) = resolve_line_col(idx, src, f.span)
+        out.push(Diagnostic {
+            file: file.clone(),
+            code: rule_code(f.rule_id),
+            rule: rule_name(f.rule_id),
+            severity: "warning",
+            line,
+            column: col,
+            end_column: end_col,
+            message: f.message.clone(),
+            help: f.help.clone(),
+            snippet,
+            fixable: f.fix is .Some(_),
+        })
+    }
+    out
+}
