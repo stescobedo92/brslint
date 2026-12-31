@@ -12,13 +12,27 @@ pub const RULE_PRINTLN_LIB: u8 = 8u8
 pub const RULE_NAMING: u8 = 9u8
 pub const RULE_NEEDLESS_RETURN: u8 = 10u8
 pub const RULE_DOUBLE_NEG: u8 = 11u8
-pub const RULE_COUNT: u8 = 12u8
-pub const ALL_RULES_MASK: u32 = 4095u32
+pub const RULE_PANIC_PROD: u8 = 12u8
+pub const RULE_EXPECT_PROD: u8 = 13u8
+pub const RULE_EMPTY_EXPECT: u8 = 14u8
+pub const RULE_UNREACHABLE_PROD: u8 = 15u8
+pub const RULE_ASSERT_CONST: u8 = 16u8
+pub const RULE_WHILE_TRUE: u8 = 17u8
+pub const RULE_REDUNDANT_PARENS: u8 = 18u8
+pub const RULE_WILDCARD_IMPORTS: u8 = 19u8
+pub const RULE_BROAD_ALLOW: u8 = 20u8
+pub const RULE_MISSING_PANIC_REASON: u8 = 21u8
+pub const RULE_HARDCODED_PATH: u8 = 22u8
+pub const RULE_TODO_COMMENT: u8 = 23u8
+pub const RULE_COUNT: u8 = 24u8
+pub const ALL_RULES_MASK: u32 = 16777215u32
+pub const OPT_IN_RULES_MASK: u32 = 40960u32
+pub const DEFAULT_RULES_MASK: u32 = 16736255u32
 
 @derive(cli.Command)
 @cli.Command(
     name: "brslint",
-    version: "0.1.0",
+    version: "0.2.0",
     about: "Extremely fast Rust linter written 100% in Blood",
 )
 pub struct CliArgs {
@@ -70,6 +84,18 @@ priv fn rule_code(id: u8) -> str {
         9u8 => "R010"
         10u8 => "R011"
         11u8 => "R012"
+        12u8 => "R013"
+        13u8 => "R014"
+        14u8 => "R015"
+        15u8 => "R016"
+        16u8 => "R017"
+        17u8 => "R018"
+        18u8 => "R019"
+        19u8 => "R020"
+        20u8 => "R021"
+        21u8 => "R022"
+        22u8 => "R023"
+        23u8 => "R024"
         _ => "R000"
     }
 }
@@ -88,6 +114,18 @@ priv fn rule_name(id: u8) -> str {
         9u8 => "naming-convention"
         10u8 => "needless-return"
         11u8 => "double-negation"
+        12u8 => "panic-in-prod"
+        13u8 => "expect-in-prod"
+        14u8 => "empty-expect"
+        15u8 => "unreachable-in-prod"
+        16u8 => "assert-constant"
+        17u8 => "while-true"
+        18u8 => "redundant-parens"
+        19u8 => "wildcard-imports"
+        20u8 => "broad-allow"
+        21u8 => "missing-panic-reason"
+        22u8 => "hardcoded-path"
+        23u8 => "todo-comment"
         _ => "unknown"
     }
 }
@@ -209,12 +247,101 @@ priv fn resolve_rule_id_bytes(raw_in: [u8]) -> Option<u8> {
     {
         return .Some(RULE_DOUBLE_NEG)
     }
+    if bytes_eq_ascii_ci(raw, "r013")
+        || bytes_eq_ascii_ci(raw, "panic-in-prod")
+        || bytes_eq_ascii_ci(raw, "panic_in_prod")
+        || bytes_eq_ascii_ci(raw, "clippy::panic")
+        || bytes_eq_ascii_ci(raw, "panic")
+    {
+        return .Some(RULE_PANIC_PROD)
+    }
+    if bytes_eq_ascii_ci(raw, "r014")
+        || bytes_eq_ascii_ci(raw, "expect-in-prod")
+        || bytes_eq_ascii_ci(raw, "expect_in_prod")
+        || bytes_eq_ascii_ci(raw, "clippy::expect_used")
+        || bytes_eq_ascii_ci(raw, "expect_used")
+    {
+        return .Some(RULE_EXPECT_PROD)
+    }
+    if bytes_eq_ascii_ci(raw, "r015")
+        || bytes_eq_ascii_ci(raw, "empty-expect")
+        || bytes_eq_ascii_ci(raw, "empty_expect")
+    {
+        return .Some(RULE_EMPTY_EXPECT)
+    }
+    if bytes_eq_ascii_ci(raw, "r016")
+        || bytes_eq_ascii_ci(raw, "unreachable-in-prod")
+        || bytes_eq_ascii_ci(raw, "unreachable_in_prod")
+        || bytes_eq_ascii_ci(raw, "clippy::unreachable")
+        || bytes_eq_ascii_ci(raw, "unreachable")
+    {
+        return .Some(RULE_UNREACHABLE_PROD)
+    }
+    if bytes_eq_ascii_ci(raw, "r017")
+        || bytes_eq_ascii_ci(raw, "assert-constant")
+        || bytes_eq_ascii_ci(raw, "assert_constant")
+        || bytes_eq_ascii_ci(raw, "clippy::assertions_on_constants")
+        || bytes_eq_ascii_ci(raw, "assertions_on_constants")
+    {
+        return .Some(RULE_ASSERT_CONST)
+    }
+    if bytes_eq_ascii_ci(raw, "r018")
+        || bytes_eq_ascii_ci(raw, "while-true")
+        || bytes_eq_ascii_ci(raw, "while_true")
+    {
+        return .Some(RULE_WHILE_TRUE)
+    }
+    if bytes_eq_ascii_ci(raw, "r019")
+        || bytes_eq_ascii_ci(raw, "redundant-parens")
+        || bytes_eq_ascii_ci(raw, "redundant_parens")
+        || bytes_eq_ascii_ci(raw, "unused_parens")
+        || bytes_eq_ascii_ci(raw, "clippy::double_parens")
+        || bytes_eq_ascii_ci(raw, "double_parens")
+    {
+        return .Some(RULE_REDUNDANT_PARENS)
+    }
+    if bytes_eq_ascii_ci(raw, "r020")
+        || bytes_eq_ascii_ci(raw, "wildcard-imports")
+        || bytes_eq_ascii_ci(raw, "wildcard_imports")
+        || bytes_eq_ascii_ci(raw, "clippy::wildcard_imports")
+        || bytes_eq_ascii_ci(raw, "clippy::enum_glob_use")
+        || bytes_eq_ascii_ci(raw, "enum_glob_use")
+    {
+        return .Some(RULE_WILDCARD_IMPORTS)
+    }
+    if bytes_eq_ascii_ci(raw, "r021")
+        || bytes_eq_ascii_ci(raw, "broad-allow")
+        || bytes_eq_ascii_ci(raw, "broad_allow")
+        || bytes_eq_ascii_ci(raw, "clippy::allow_attributes")
+    {
+        return .Some(RULE_BROAD_ALLOW)
+    }
+    if bytes_eq_ascii_ci(raw, "r022")
+        || bytes_eq_ascii_ci(raw, "missing-panic-reason")
+        || bytes_eq_ascii_ci(raw, "missing_panic_reason")
+        || bytes_eq_ascii_ci(raw, "clippy::should_panic_without_expect")
+        || bytes_eq_ascii_ci(raw, "should_panic_without_expect")
+    {
+        return .Some(RULE_MISSING_PANIC_REASON)
+    }
+    if bytes_eq_ascii_ci(raw, "r023")
+        || bytes_eq_ascii_ci(raw, "hardcoded-path")
+        || bytes_eq_ascii_ci(raw, "hardcoded_path")
+    {
+        return .Some(RULE_HARDCODED_PATH)
+    }
+    if bytes_eq_ascii_ci(raw, "r024")
+        || bytes_eq_ascii_ci(raw, "todo-comment")
+        || bytes_eq_ascii_ci(raw, "todo_comment")
+    {
+        return .Some(RULE_TODO_COMMENT)
+    }
     .None
 }
 
 priv fn build_rule_mask(select: [str], ignore: [str]) -> Result<u32, str> {
     let mask = if select.len() == 0 {
-        ALL_RULES_MASK
+        DEFAULT_RULES_MASK
     } else {
         let m: u32 = 0u32
         for item in select {
@@ -223,6 +350,8 @@ priv fn build_rule_mask(select: [str], ignore: [str]) -> Result<u32, str> {
                 if trimmed == "" { continue }
                 if bytes_eq_ascii_ci(trimmed, "all") {
                     m = m | ALL_RULES_MASK
+                } else if bytes_eq_ascii_ci(trimmed, "default") {
+                    m = m | DEFAULT_RULES_MASK
                 } else if resolve_rule_id_bytes(trimmed) is .Some(id) {
                     m = m | rule_bit(id)
                 } else {

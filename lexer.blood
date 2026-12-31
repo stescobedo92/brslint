@@ -76,11 +76,22 @@ pub const TK_KW_REF: u8 = 75u8
 pub const TF_SAFETY_BEFORE: u8 = 1u8
 pub const TF_COMMENT_BEFORE: u8 = 2u8
 
+pub const TODO_KIND_TODO: u8 = 0u8
+pub const TODO_KIND_FIXME: u8 = 1u8
+pub const TODO_KIND_HACK: u8 = 2u8
+
+@derive(Copy)
+pub struct TodoComment {
+    pub span: Span,
+    pub kind: u8,
+}
+
 pub struct TokenStream {
     pub kinds: Vec<u8>,
     pub starts: Vec<u32>,
     pub lens: Vec<u32>,
     pub flags: Vec<u8>,
+    pub todo_comments: Vec<TodoComment>,
 }
 
 priv fn new_token_stream(est_tokens: u64) -> TokenStream {
@@ -89,6 +100,7 @@ priv fn new_token_stream(est_tokens: u64) -> TokenStream {
         starts: Vec.with_capacity(est_tokens),
         lens: Vec.with_capacity(est_tokens),
         flags: Vec.with_capacity(est_tokens),
+        todo_comments: [],
     }
 }
 
@@ -144,6 +156,101 @@ priv fn is_ascii_digit(b: u8) -> bool {
 
 priv fn is_hex_digit(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Checks `src[pos..line_e]` for uppercase `TODO`, `FIXME`, or `HACK` with identifier boundaries.
+priv fn match_upper_todo_at(src: [u8], pos: u64, line_s: u64, line_e: u64) -> Option<(u32, u8)> {
+    if pos > line_s && is_ident_cont(src[pos - 1]) { return .None }
+    let b0 = src[pos]
+    if b0 == 'T' && pos + 4 <= line_e && std.bytes.eq(src[pos..(pos + 4)], b"TODO") {
+        if pos + 4 == line_e || !is_ident_cont(src[pos + 4]) {
+            return .Some((4u32, TODO_KIND_TODO))
+        }
+    } else if b0 == 'F' && pos + 5 <= line_e && std.bytes.eq(src[pos..(pos + 5)], b"FIXME") {
+        if pos + 5 == line_e || !is_ident_cont(src[pos + 5]) {
+            return .Some((5u32, TODO_KIND_FIXME))
+        }
+    } else if b0 == 'H' && pos + 4 <= line_e && std.bytes.eq(src[pos..(pos + 4)], b"HACK") {
+        if pos + 4 == line_e || !is_ident_cont(src[pos + 4]) {
+            return .Some((4u32, TODO_KIND_HACK))
+        }
+    }
+    .None
+}
+
+/// Scans a single comment line `src[line_s..line_e]` for at most one `TODO`/`FIXME`/`HACK` marker.
+priv fn scan_comment_todo_line(src: [u8], line_s: u64, line_e: u64, mut out: Vec<TodoComment>) {
+    if line_e < line_s + 4 { return }
+
+    let best_pos = std.u64.MAX
+    let best_len: u32 = 0u32
+    let best_kind: u8 = 0u8
+
+    let at = line_s
+    while at + 4 <= line_e {
+        let pos = std.bytes.find_byte3(src, at, line_e, 'T', 'F', 'H')
+        if pos >= line_e { break }
+        if match_upper_todo_at(src, pos, line_s, line_e) is .Some((kw_len, kw_kind)) {
+            best_pos = pos
+            best_len = kw_len
+            best_kind = kw_kind
+            break
+        }
+        at = pos + 1
+    }
+
+    let col_at = line_s + 4
+    let col_limit = if best_pos < line_e { best_pos } else { line_e }
+    while col_at < col_limit {
+        let colon = std.bytes.find_byte(src, col_at, col_limit, ':')
+        if colon >= col_limit { break }
+        if colon >= line_s + 4 && std.bytes.eq(src[(colon - 4)..colon], b"todo") {
+            let s = colon - 4
+            if s == line_s || !is_ident_cont(src[s - 1]) {
+                best_pos = s
+                best_len = 4u32
+                best_kind = TODO_KIND_TODO
+                break
+            }
+        }
+        if colon >= line_s + 5 && std.bytes.eq(src[(colon - 5)..colon], b"fixme") {
+            let s = colon - 5
+            if s == line_s || !is_ident_cont(src[s - 1]) {
+                best_pos = s
+                best_len = 5u32
+                best_kind = TODO_KIND_FIXME
+                break
+            }
+        }
+        if colon >= line_s + 4 && std.bytes.eq(src[(colon - 4)..colon], b"hack") {
+            let s = colon - 4
+            if s == line_s || !is_ident_cont(src[s - 1]) {
+                best_pos = s
+                best_len = 4u32
+                best_kind = TODO_KIND_HACK
+                break
+            }
+        }
+        col_at = colon + 1
+    }
+
+    if best_pos < line_e && best_pos <= std.u32.MAX_U64 {
+        out.push(TodoComment {
+            span: Span { start: best_pos.to_u32(), len: best_len },
+            kind: best_kind,
+        })
+    }
+}
+
+/// Scans `src[from..to]` line-by-line and appends any `TODO`/`FIXME`/`HACK` comment findings.
+priv fn scan_comment_todos(src: [u8], from: u64, to: u64, mut out: Vec<TodoComment>) {
+    if to < from + 4 || to > src.len() { return }
+    let line_s = from
+    while line_s < to {
+        let nl = std.bytes.find_byte(src, line_s, to, '\n')
+        scan_comment_todo_line(src, line_s, nl, mut out)
+        line_s = if nl < to { nl + 1 } else { to }
+    }
 }
 
 /// Returns `true` when `src[from..to]` contains a `SAFETY:` or `# Safety` annotation.
@@ -386,6 +493,7 @@ priv fn lex_rust(src: [u8]) -> TokenStream {
             if comment_has_safety(src, i + 2, nl) {
                 pending_safety = true
             }
+            scan_comment_todos(src, i + 2, nl, mut ts.todo_comments)
             pending_comment = true
             i = if nl < n { nl + 1 } else { n }
             continue
@@ -411,9 +519,11 @@ priv fn lex_rust(src: [u8]) -> TokenStream {
                     p = hit + 1
                 }
             }
-            if comment_has_safety(src, i + 2, p) {
+            let body_end = if depth == 0 && p >= i + 4 { p - 2 } else { p }
+            if comment_has_safety(src, i + 2, body_end) {
                 pending_safety = true
             }
+            scan_comment_todos(src, i + 2, body_end, mut ts.todo_comments)
             pending_comment = true
             i = p
             continue

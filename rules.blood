@@ -34,6 +34,161 @@ priv fn is_snake_case_name(raw: [u8]) -> bool {
     true
 }
 
+priv fn has_comment_in_tok_range(ts: TokenStream, from_tok: u64, to_tok_inclusive: u64) -> bool {
+    let n = tok_len_count(ts)
+    if from_tok >= n { return false }
+    let end = if to_tok_inclusive < n { to_tok_inclusive + 1 } else { n }
+    for t in from_tok..end {
+        if tok_has_comment_before(ts, t) { return true }
+    }
+    false
+}
+
+priv fn is_clean_single_paren(a: AstArena, n: AstNode) -> bool {
+    if n.kind != NK_PAREN || node_has_flag(n, NF_IS_TUPLE) || n.args_len != 1u32 || n.lhs == NODE_NONE {
+        return false
+    }
+    let inner = a.nodes[n.lhs.to_u64()]
+    inner.tok_start == n.tok_start + 1u32 && inner.tok_end + 1u32 == n.tok_end
+}
+
+priv fn eval_const_bool_depth(a: AstArena, node_id: u32, depth: u64) -> Option<bool> {
+    if depth >= 32 || node_id == NODE_NONE || node_id.to_u64() >= a.nodes.len() { return .None }
+    let n = a.nodes[node_id.to_u64()]
+    if n.kind == NK_LITERAL {
+        if n.extra == LIT_BOOL_TRUE { return .Some(true) }
+        if n.extra == LIT_BOOL_FALSE { return .Some(false) }
+        return .None
+    }
+    if n.kind == NK_UNARY && n.extra == TK_BANG.to_u32() {
+        if eval_const_bool_depth(a, n.lhs, depth + 1) is .Some(b) {
+            return .Some(!b)
+        }
+        return .None
+    }
+    if is_clean_single_paren(a, n) {
+        return eval_const_bool_depth(a, n.lhs, depth + 1)
+    }
+    .None
+}
+
+priv fn eval_const_bool(a: AstArena, node_id: u32) -> Option<bool> {
+    eval_const_bool_depth(a, node_id, 0u64)
+}
+
+priv fn is_true_cond_expr_depth(a: AstArena, node_id: u32, depth: u64) -> bool {
+    if depth >= 32 || node_id == NODE_NONE || node_id.to_u64() >= a.nodes.len() { return false }
+    let n = a.nodes[node_id.to_u64()]
+    if n.kind == NK_LITERAL && n.extra == LIT_BOOL_TRUE { return true }
+    if is_clean_single_paren(a, n) {
+        return is_true_cond_expr_depth(a, n.lhs, depth + 1)
+    }
+    false
+}
+
+priv fn is_true_cond_expr(a: AstArena, node_id: u32) -> bool {
+    is_true_cond_expr_depth(a, node_id, 0u64)
+}
+
+priv fn extract_string_body(raw: [u8]) -> ([u8], bool) {
+    let n = raw.len()
+    if n < 2 { return (b"", false) }
+    let p: u64 = 0
+    if (raw[0] == 'b' || raw[0] == 'c') && n >= 3 {
+        p = 1
+    }
+    if raw[p] == '"' {
+        if n > p + 1 && raw[n - 1] == '"' {
+            return (raw[(p + 1)..(n - 1)], false)
+        }
+        return (raw[(p + 1)..n], false)
+    }
+    if raw[p] == 'r' {
+        let hp = p + 1
+        let hashes: u64 = 0
+        while hp < n && raw[hp] == '#' {
+            hashes += 1
+            hp += 1
+        }
+        if hp < n && raw[hp] == '"' {
+            let start = hp + 1
+            let suffix_len = 1 + hashes
+            if n >= start + suffix_len && raw[n - suffix_len] == '"' {
+                return (raw[start..(n - suffix_len)], true)
+            }
+            return (raw[start..n], true)
+        }
+    }
+    (b"", false)
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_hardcoded_unix_root_seg(seg: [u8]) -> bool {
+    std.bytes.eq(seg, b"Users")
+        || std.bytes.eq(seg, b"home")
+        || std.bytes.eq(seg, b"root")
+        || std.bytes.eq(seg, b"tmp")
+        || std.bytes.eq(seg, b"etc")
+        || std.bytes.eq(seg, b"var")
+        || std.bytes.eq(seg, b"opt")
+        || std.bytes.eq(seg, b"usr")
+        || std.bytes.eq(seg, b"mnt")
+        || std.bytes.eq(seg, b"srv")
+        || std.bytes.eq(seg, b"Volumes")
+        || std.bytes.eq(seg, b"private")
+}
+
+priv fn is_hardcoded_abs_path(raw_tok: [u8]) -> bool {
+    let (body, is_raw) = extract_string_body(raw_tok)
+    let bn = body.len()
+    if bn < 3 { return false }
+
+    // Windows drive path: `C:\...`, `C:\\...`, `C:/...`
+    if is_ascii_letter(body[0]) && body[1] == ':' {
+        if body[2] == '/' {
+            return true
+        }
+        if is_raw && body[2] == '\\' {
+            return true
+        }
+        if !is_raw && bn >= 4 && body[2] == '\\' && body[3] == '\\' {
+            return true
+        }
+        return false
+    }
+
+    // Windows UNC path: `\\server\share`
+    if is_raw {
+        if bn >= 5 && body[0] == '\\' && body[1] == '\\' && body[2] != '\\' {
+            let sep = std.bytes.find_byte(body, 3u64, bn, '\\')
+            if sep < bn && sep + 1 < bn { return true }
+        }
+    } else {
+        if bn >= 8 && std.bytes.eq(body[0..4], b"\\\\") && body[4] != '\\' {
+            let pos = std.bytes.find(body, 5u64, bn, b"\\\\")
+            if pos < bn && pos + 2 < bn { return true }
+        }
+    }
+
+    // Unix/macOS absolute filesystem path: `/Users/...`, `/home/...`, `/etc/...`, etc.
+    if bn >= 5 && body[0] == '/' && body[1] != '/' {
+        let slash2 = std.bytes.find_byte(body, 1u64, bn, '/')
+        if slash2 > 1 && slash2 + 1 < bn {
+            let seg1 = body[1..slash2]
+            let next_b = body[slash2 + 1]
+            if next_b != '/' && next_b != ':' && next_b != '{' && next_b != '*' {
+                if is_hardcoded_unix_root_seg(seg1) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn is_upper_camel_name(raw: [u8]) -> bool {
     if raw.len() == 0 { return true }
     let start: u64 = 0
@@ -115,13 +270,14 @@ priv fn check_args_range(
     eff_test: bool,
     eff_extern: bool,
     is_lib_file: bool,
+    in_op_ctx: bool,
     mut out: Vec<RawFinding>,
 ) {
     let c0 = args_start.to_u64()
     let cn = args_len.to_u64()
     for i in 0u64..cn {
         let cid = a.children[c0 + i]
-        check_node(a, ts, src, cid, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+        check_node(a, ts, src, cid, eff_mask, eff_test, eff_extern, is_lib_file, false, in_op_ctx, NODE_NONE, mut out)
     }
 }
 
@@ -135,6 +291,8 @@ priv fn check_node(
     in_extern: bool,
     is_lib_file: bool,
     is_tail_of_fn: bool,
+    in_op_ctx: bool,
+    skip_paren_id: u32,
     mut out: Vec<RawFinding>,
 ) {
     if node_id == NODE_NONE || node_id.to_u64() >= a.nodes.len() { return }
@@ -145,7 +303,7 @@ priv fn check_node(
 
     match n.kind {
         0u8 => {
-            check_args_range(a, ts, src, n.lhs, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            check_args_range(a, ts, src, n.lhs, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
         }
         1u8 => {
             if !eff_extern && tok_kind(ts, n.name_tok.to_u64()) == TK_IDENT {
@@ -160,7 +318,7 @@ priv fn check_node(
                     )
                 }
             }
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
         }
         2u8 => {
             if node_has_flag(n, NF_UNSAFE) && !node_has_flag(n, NF_HAS_SAFETY) {
@@ -191,7 +349,7 @@ priv fn check_node(
                 for i in 0u64..cn {
                     let is_last = i + 1 == cn
                     let cid = a.children[c0 + i]
-                    check_node(a, ts, src, cid, body_mask, eff_test, eff_extern, is_lib_file, is_last, mut out)
+                    check_node(a, ts, src, cid, body_mask, eff_test, eff_extern, is_lib_file, is_last, false, NODE_NONE, mut out)
                 }
             }
         }
@@ -216,7 +374,9 @@ priv fn check_node(
                 for i in 0u64..cn {
                     let vid = a.children[c0 + i]
                     let vnode = a.nodes[vid.to_u64()]
-                    if !skip_naming && tok_kind(ts, vnode.name_tok.to_u64()) == TK_IDENT {
+                    if vnode.kind == NK_ATTR {
+                        check_node(a, ts, src, vid, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
+                    } else if !skip_naming && tok_kind(ts, vnode.name_tok.to_u64()) == TK_IDENT {
                         let vname = tok_bytes(ts, src, vnode.name_tok.to_u64())
                         if !is_upper_camel_name(vname) {
                             let vs = std.text.from_utf8_lossy(vname)
@@ -230,7 +390,7 @@ priv fn check_node(
                     }
                 }
             } else if n.extra == TY_TRAIT && n.rhs == 1u32 {
-                check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+                check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
             }
         }
         5u8 => {
@@ -246,7 +406,7 @@ priv fn check_node(
                     )
                 }
             }
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
         }
         6u8 => {
             if node_has_flag(n, NF_UNSAFE) && !node_has_flag(n, NF_HAS_SAFETY) {
@@ -257,10 +417,10 @@ priv fn check_node(
                     .None,
                 )
             }
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
         }
         7u8 => {
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, true, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, true, is_lib_file, false, false, NODE_NONE, mut out)
         }
         8u8 => {
             if node_has_flag(n, NF_UNSAFE) && !node_has_flag(n, NF_HAS_SAFETY) {
@@ -279,7 +439,7 @@ priv fn check_node(
                     .None,
                 )
             }
-            check_args_range(a, ts, src, n.lhs, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            check_args_range(a, ts, src, n.lhs, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
         }
         9u8 => {
             if is_tail_of_fn {
@@ -302,7 +462,7 @@ priv fn check_node(
                     fix,
                 )
             }
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
         }
         10u8 => {
             let mname = tok_bytes(ts, src, n.name_tok.to_u64())
@@ -312,7 +472,7 @@ priv fn check_node(
                     let inner = a.nodes[n.lhs.to_u64()]
                     let raw_inner = slice_for_node(ts, src, inner)
                     if raw_inner != "" {
-                        let rep = if node_has_flag(inner, NF_IS_SIMPLE_EXPR) {
+                        let rep = if !in_op_ctx || node_has_flag(inner, NF_IS_SIMPLE_EXPR) {
                             raw_inner
                         } else {
                             "($raw_inner)"
@@ -338,6 +498,20 @@ priv fn check_node(
                     "complete the implementation or return an explicit error",
                     .None,
                 )
+            } else if !eff_test && std.bytes.eq(mname, b"panic") {
+                emit_finding(
+                    mut out, eff_mask, RULE_PANIC_PROD, sp,
+                    "`panic!` macro in non-test code will abort or unwind at runtime",
+                    "return a `Result` or `Option` error instead of panicking",
+                    .None,
+                )
+            } else if !eff_test && std.bytes.eq(mname, b"unreachable") {
+                emit_finding(
+                    mut out, eff_mask, RULE_UNREACHABLE_PROD, sp,
+                    "`unreachable!` macro in non-test code will panic if reached",
+                    "encode the invariant in types or return an explicit error instead",
+                    .None,
+                )
             } else if is_lib_file && !eff_test && (std.bytes.eq(mname, b"println") || std.bytes.eq(mname, b"eprintln")) {
                 let ms = std.text.from_utf8_lossy(mname)
                 emit_finding(
@@ -346,8 +520,22 @@ priv fn check_node(
                     "return structured data or use `log` / `tracing` instead of printing directly",
                     .None,
                 )
+            } else if (std.bytes.eq(mname, b"assert") || std.bytes.eq(mname, b"debug_assert")) && n.lhs != NODE_NONE {
+                if eval_const_bool(a, n.lhs) is .Some(bval) {
+                    let msg = if bval {
+                        "assertion against a constant `true` expression always passes"
+                    } else {
+                        "assertion against a constant `false` expression always panics"
+                    }
+                    let help_str = if bval {
+                        "remove the no-op assertion or assert a runtime condition"
+                    } else {
+                        "replace with `panic!` or `unreachable!` if failure is intended"
+                    }
+                    emit_finding(mut out, eff_mask, RULE_ASSERT_CONST, sp, msg, help_str, .None)
+                }
             }
-            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
         }
         11u8 => {
             let mname = tok_bytes(ts, src, n.name_tok.to_u64())
@@ -358,6 +546,39 @@ priv fn check_node(
                     "propagate with `?`, handle with `match`, or use `.expect(\"reason\")`",
                     .None,
                 )
+            } else if n.rhs == 1u32 && std.bytes.eq(mname, b"expect") {
+                if !eff_test {
+                    emit_finding(
+                        mut out, eff_mask, RULE_EXPECT_PROD, tok_span(ts, n.name_tok),
+                        "calling `.expect()` in non-test code may panic at runtime",
+                        "propagate with `?` or handle the error explicitly",
+                        .None,
+                    )
+                }
+                if n.args_len >= 1u32 && n.args_start.to_u64() < a.children.len() {
+                    let arg_id = a.children[n.args_start.to_u64()]
+                    if arg_id != NODE_NONE && arg_id.to_u64() < a.nodes.len() {
+                        let arg_node = a.nodes[arg_id.to_u64()]
+                        if arg_node.kind == NK_LITERAL && tok_kind(ts, arg_node.name_tok.to_u64()) == TK_STRING {
+                            let raw_tok = tok_bytes(ts, src, arg_node.name_tok.to_u64())
+                            let last_b = if raw_tok.len() > 0 { raw_tok[raw_tok.len() - 1] } else { 0u8 }
+                            if raw_tok.len() >= 2 && (last_b == '"' || last_b == '#') {
+                                let (body, _) = extract_string_body(raw_tok)
+                                if body.len() == 0 {
+                                    let ms = tok_start(ts, n.name_tok.to_u64())
+                                    let me = tok_end(ts, n.tok_end.to_u64())
+                                    let mlen = if me >= ms { me - ms } else { 1u32 }
+                                    emit_finding(
+                                        mut out, eff_mask, RULE_EMPTY_EXPECT, Span { start: ms, len: mlen },
+                                        "`.expect(\"\")` has an empty error message",
+                                        "provide a descriptive invariant message explaining why this cannot fail",
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             } else if n.rhs == 0u32 && std.bytes.eq(mname, b"clone") && n.lhs != NODE_NONE {
                 let recv = a.nodes[n.lhs.to_u64()]
                 let is_redundant = recv.kind == NK_LITERAL
@@ -379,12 +600,12 @@ priv fn check_node(
                     )
                 }
             }
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
-            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, true, NODE_NONE, mut out)
+            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
         }
         12u8 => {
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
-            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, true, NODE_NONE, mut out)
+            check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
         }
         13u8 => {
             let op_k = n.extra.to_u8()
@@ -428,8 +649,8 @@ priv fn check_node(
                     )
                 }
             }
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
-            check_node(a, ts, src, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, true, NODE_NONE, mut out)
+            check_node(a, ts, src, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, true, NODE_NONE, mut out)
         }
         14u8 => {
             if n.extra == TK_BANG.to_u32() && n.lhs != NODE_NONE {
@@ -443,27 +664,164 @@ priv fn check_node(
                     )
                 }
             }
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, true, NODE_NONE, mut out)
         }
         15u8 => {
-            if n.args_len > 0u32 {
-                check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+            let next_skip = NODE_NONE
+            if node_id != skip_paren_id && is_clean_single_paren(a, n) {
+                let inner = a.nodes[n.lhs.to_u64()]
+                let is_double = is_clean_single_paren(a, inner)
+                let is_ctx = node_has_flag(n, NF_UNWRAPPABLE_PAREN)
+                let is_atom = inner.tok_start == inner.tok_end
+                    && (inner.kind == NK_PATH_OR_ATOM
+                        || (inner.kind == NK_LITERAL && !(in_op_ctx && tok_kind(ts, inner.name_tok.to_u64()) == TK_NUMBER)))
+                if is_double || is_ctx || is_atom {
+                    let sp = node_span(ts, n)
+                    let fix: Option<FixEdit> = if !has_comment_in_tok_range(ts, n.tok_start.to_u64() + 1, n.tok_end.to_u64()) {
+                        let rep = slice_for_node(ts, src, inner)
+                        if rep != "" {
+                            .Some(FixEdit { start: sp.start, end: sp.start + sp.len, replacement: rep })
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    emit_finding(
+                        mut out, eff_mask, RULE_REDUNDANT_PARENS, sp,
+                        "unnecessary parentheses around expression",
+                        "remove the redundant parentheses",
+                        fix,
+                    )
+                    if is_double {
+                        next_skip = n.lhs
+                    }
+                }
+            }
+            if n.args_len > 0u32 && !is_clean_single_paren(a, n) {
+                check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
             } else {
-                check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+                check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, next_skip, mut out)
+            }
+        }
+        16u8 => {
+            if tok_kind(ts, n.name_tok.to_u64()) == TK_STRING
+                && is_hardcoded_abs_path(tok_bytes(ts, src, n.name_tok.to_u64()))
+            {
+                emit_finding(
+                    mut out, eff_mask, RULE_HARDCODED_PATH, node_span(ts, n),
+                    "hardcoded absolute filesystem path in string literal",
+                    "read the path from configuration, CLI arguments, or environment variables",
+                    .None,
+                )
             }
         }
         17u8 => {
-            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
             if n.rhs != NODE_NONE {
-                check_node(a, ts, src, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+                check_node(a, ts, src, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
             }
         }
         18u8 => {
             if n.args_len > 0u32 {
-                check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, mut out)
+                check_args_range(a, ts, src, n.args_start, n.args_len, eff_mask, eff_test, eff_extern, is_lib_file, false, mut out)
+            }
+        }
+        19u8 => {
+            let skip_cond_paren = NODE_NONE
+            if n.lhs != NODE_NONE && is_true_cond_expr(a, n.lhs) {
+                let cond_n = a.nodes[n.lhs.to_u64()]
+                let ws = tok_start(ts, n.tok_start.to_u64())
+                let ce = tok_end(ts, cond_n.tok_end.to_u64())
+                let len = if ce >= ws { ce - ws } else { 1u32 }
+                let fix: Option<FixEdit> = if !has_comment_in_tok_range(ts, n.tok_start.to_u64() + 1, cond_n.tok_end.to_u64()) {
+                    .Some(FixEdit { start: ws, end: ce, replacement: "loop" })
+                } else {
+                    .None
+                }
+                emit_finding(
+                    mut out, eff_mask, RULE_WHILE_TRUE, Span { start: ws, len },
+                    "`while true` can be written more idiomatically as `loop`",
+                    "replace `while true` with `loop`",
+                    fix,
+                )
+                if rule_enabled(eff_mask, RULE_WHILE_TRUE) {
+                    skip_cond_paren = n.lhs
+                }
+            }
+            check_node(a, ts, src, n.lhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, skip_cond_paren, mut out)
+            check_node(a, ts, src, n.rhs, eff_mask, eff_test, eff_extern, is_lib_file, false, false, NODE_NONE, mut out)
+        }
+        20u8 => {
+            if n.extra == USE_WILDCARD || (n.extra == USE_SUPER_WILDCARD && !eff_test) {
+                emit_finding(
+                    mut out, eff_mask, RULE_WILDCARD_IMPORTS, node_span(ts, n),
+                    "wildcard glob import `::*` obscures which items are in scope",
+                    "import explicit items by name instead of `*`",
+                    .None,
+                )
+            }
+        }
+        21u8 => {
+            if n.extra == ATTR_BROAD_ALLOW {
+                emit_finding(
+                    mut out, eff_mask, RULE_BROAD_ALLOW, node_span(ts, n),
+                    "broad `allow` attribute suppresses all compiler and linter warnings",
+                    "allow only specific lints instead of suppressing all warnings",
+                    .None,
+                )
+            } else if n.extra == ATTR_MISSING_PANIC_REASON {
+                emit_finding(
+                    mut out, eff_mask, RULE_MISSING_PANIC_REASON, node_span(ts, n),
+                    "`#[should_panic]` attribute is missing an `expected = \"...\"` reason",
+                    "add `expected = \"...\"` to verify the exact panic message",
+                    .None,
+                )
             }
         }
         _ => ()
+    }
+}
+
+priv fn effective_mask_for_offset(
+    a: AstArena,
+    ts: TokenStream,
+    root_mask: u32,
+    offset: u32,
+) -> u32 {
+    let cmask = root_mask
+    let tc_len = tok_len_count(ts)
+    for i in 0u64..a.nodes.len() {
+        let n = a.nodes[i]
+        if n.kind == NK_ROOT { continue }
+        if n.allow_mask == 0u32 && n.deny_mask == 0u32 { continue }
+        if n.tok_start.to_u64() >= tc_len || n.tok_end.to_u64() >= tc_len { continue }
+        let s = tok_start(ts, n.tok_start.to_u64())
+        let e = tok_end(ts, n.tok_end.to_u64())
+        if s <= offset && offset <= e {
+            cmask = effective_rule_mask(cmask, n.allow_mask, n.deny_mask)
+        }
+    }
+    cmask
+}
+
+priv fn emit_todo_comments(
+    todos: [TodoComment],
+    mask: u32,
+    mut out: Vec<RawFinding>,
+) {
+    for tc in todos {
+        let tag = match tc.kind {
+            0u8 => "TODO"
+            1u8 => "FIXME"
+            _ => "HACK"
+        }
+        emit_finding(
+            mut out, mask, RULE_TODO_COMMENT, tc.span,
+            "`$tag` comment left in source code",
+            "resolve the note or track it in an issue before shipping",
+            .None,
+        )
     }
 }
 
@@ -471,10 +829,34 @@ priv fn lint_bytes(src: [u8], is_lib_file: bool, file_in_test: bool, base_mask: 
     let lines = count_lines_fast(src)
     let ts = lex_rust(src)
     if tok_len_count(ts) == 0 {
-        return ([], lines)
+        let findings: Vec<RawFinding> = []
+        emit_todo_comments(ts.todo_comments, base_mask, mut findings)
+        return (findings, lines)
     }
     let (arena, root_mask) = parse_rust_module(ts, src, file_in_test, base_mask)
     let findings: Vec<RawFinding> = []
-    check_node(arena, ts, src, arena.root, root_mask, file_in_test, false, is_lib_file, false, mut findings)
+    check_node(arena, ts, src, arena.root, root_mask, file_in_test, false, is_lib_file, false, false, NODE_NONE, mut findings)
+    if ts.todo_comments.len() > 0 {
+        for tc in ts.todo_comments {
+            let cmask = effective_mask_for_offset(arena, ts, root_mask, tc.span.start)
+            let tag = match tc.kind {
+                0u8 => "TODO"
+                1u8 => "FIXME"
+                _ => "HACK"
+            }
+            emit_finding(
+                mut findings, cmask, RULE_TODO_COMMENT, tc.span,
+                "`$tag` comment left in source code",
+                "resolve the note or track it in an issue before shipping",
+                .None,
+            )
+        }
+    }
+    if findings.len() > 1 {
+        findings.sort_by { a_f, b_f =>
+            let c = a_f.span.start.cmp(b_f.span.start)
+            if c is .Equal { a_f.rule_id.cmp(b_f.rule_id) } else { c }
+        }
+    }
     (findings, lines)
 }

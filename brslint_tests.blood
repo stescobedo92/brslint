@@ -15,6 +15,16 @@ priv fn count_rule(findings: [RawFinding], rule_id: u8) -> u64 {
     c
 }
 
+priv fn must_rule_mask(select: [str], ignore: [str]) -> u32 {
+    match build_rule_mask(select, ignore) {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            0u32
+        }
+    }
+}
+
 test "R001 unsafe missing safety and valid safety docs" {
     let bad = "pub unsafe fn danger(p: *const u8) -> u8 { *p }\nfn f() { unsafe { let _ = 1; } }\nunsafe impl Send for Foo {}\n"
     let (f_bad, _) = lint_bytes(bad, false, false, ALL_RULES_MASK)
@@ -115,6 +125,148 @@ test "R012 double negation" {
     let src = "fn f(x: bool) -> bool { !!x }\n"
     let (findings, _) = lint_bytes(src, false, false, ALL_RULES_MASK)
     assert count_rule(findings, RULE_DOUBLE_NEG) == 1
+}
+
+test "R013 panic in prod vs test attributes" {
+    let src = "fn prod() { panic!(\"error\"); }\n#[test]\nfn t1() { panic!(\"ok in test\"); }\n#[cfg(test)]\nmod tests {\n    fn helper() { panic!(\"ok\"); }\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_PANIC_PROD) == 1
+}
+
+test "R014 expect in prod is optional opt-in" {
+    let src = "fn prod(x: Option<u32>) -> u32 { x.expect(\"error\") }\n#[test]\nfn unit_ok() { let _ = Some(1).expect(\"error\"); }\n"
+    let (f_def, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(f_def, RULE_EXPECT_PROD) == 0
+
+    let m_cli_def = must_rule_mask([], [])
+    let (f_cli_def, _) = lint_bytes(src, false, false, m_cli_def)
+    assert count_rule(f_cli_def, RULE_EXPECT_PROD) == 0
+
+    let m_sel = must_rule_mask(["R014"], [])
+    let (f_sel, _) = lint_bytes(src, false, false, m_sel)
+    assert count_rule(f_sel, RULE_EXPECT_PROD) == 1
+
+    let m_all = must_rule_mask(["all"], [])
+    let (f_all, _) = lint_bytes(src, false, false, m_all)
+    assert count_rule(f_all, RULE_EXPECT_PROD) == 1
+
+    let attr_src = "#![warn(clippy::expect_used)]\nfn prod(x: Option<u32>) -> u32 { x.expect(\"error\") }\n#[test]\nfn unit_ok() { let _ = Some(1).expect(\"error\"); }\n"
+    let (f_attr, _) = lint_bytes(attr_src, false, false, m_cli_def)
+    assert count_rule(f_attr, RULE_EXPECT_PROD) == 1
+}
+
+test "R015 empty expect detection" {
+    let src = "fn prod(x: Option<u32>, y: Option<u32>) -> u32 {\n    let _a = y.expect(r\"\");\n    let _b = y.expect(\"reason\");\n    let _c = y.expect(\" \");\n    x.expect(\"\")\n}\n#[test]\nfn t(x: Option<u32>) { let _ = x.expect(\"\"); }\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_EMPTY_EXPECT) == 3
+}
+
+test "R016 unreachable in prod is optional opt-in" {
+    let src = "fn prod() { unreachable!(); }\n#[test]\nfn unit_ok() { unreachable!(); }\n"
+    let (f_def, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(f_def, RULE_UNREACHABLE_PROD) == 0
+
+    let m_sel = must_rule_mask(["R016"], [])
+    let (f_sel, _) = lint_bytes(src, false, false, m_sel)
+    assert count_rule(f_sel, RULE_UNREACHABLE_PROD) == 1
+
+    let m_all = must_rule_mask(["all"], [])
+    let (f_all, _) = lint_bytes(src, false, false, m_all)
+    assert count_rule(f_all, RULE_UNREACHABLE_PROD) == 1
+
+    let attr_src = "#![deny(R016)]\nfn prod() { unreachable!(); }\n#[test]\nfn unit_ok() { unreachable!(); }\n"
+    let (f_attr, _) = lint_bytes(attr_src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(f_attr, RULE_UNREACHABLE_PROD) == 1
+}
+
+test "R017 assert constant" {
+    let src = "fn f(x: i32) {\n    assert!(true);\n    assert!(false, \"msg\");\n    debug_assert!(!false);\n    assert!(x > 0);\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_ASSERT_CONST) == 3
+}
+
+test "R018 while true detection and autofix" {
+    let src = "fn f() {\n    while true { break; }\n    while (true) { break; }\n    while flag() { break; }\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_WHILE_TRUE) == 2
+    assert count_rule(findings, RULE_REDUNDANT_PARENS) == 0
+    let (patched, applied) = apply_fixes_to_bytes(src, findings)
+    assert applied == 2
+    let txt = patched.to_str()?
+    assert txt == "fn f() {\n    loop { break; }\n    loop { break; }\n    while flag() { break; }\n}\n"
+}
+
+test "R019 redundant parens detection, safe exclusions, and autofix" {
+    let src = "fn f(x: i32, a: i32, b: i32, s: &str) -> i32 {\n    if (x > 0) {}\n    let _y = (a + b);\n    if x < 0 { return (x); }\n    let _z = ((a + b)) * 2;\n    let _w = (x) + 1;\n    let _keep1 = (a + b) * 2;\n    let _keep2 = (&s).clone();\n    let _keep3 = (x as u64).to_le_bytes();\n    let _keep4 = (x,);\n    let _keep5 = ();\n    0\n}\n"
+    let (findings_def, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings_def, RULE_REDUNDANT_PARENS) == 5
+
+    let r19_mask = must_rule_mask(["R019"], [])
+    let (findings, _) = lint_bytes(src, false, false, r19_mask)
+    assert findings.len() == 5
+    let (patched, applied) = apply_fixes_to_bytes(src, findings)
+    assert applied == 5
+    let txt = patched.to_str()?
+    assert txt.contains("if x > 0 {}")
+    assert txt.contains("let _y = a + b;")
+    assert txt.contains("return x;")
+    assert txt.contains("let _z = (a + b) * 2;")
+    assert txt.contains("let _w = x + 1;")
+    assert txt.contains("let _keep1 = (a + b) * 2;")
+    assert txt.contains("let _keep2 = (&s).clone();")
+    assert txt.contains("let _keep3 = (x as u64).to_le_bytes();")
+    assert txt.contains("let _keep4 = (x,);")
+    assert txt.contains("let _keep5 = ();")
+}
+
+test "R020 wildcard imports allow use super::* only in tests" {
+    let src = "use module::*;\npub use a::{b::*, c};\nuse super::*;\nuse module::Item;\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use other::*;\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_WILDCARD_IMPORTS) == 4
+}
+
+test "R021 broad allow flags allow(warnings) without self-suppressing or enabling opt-ins" {
+    let src = "#![allow(warnings)]\nfn f(x: Option<u32>) -> u32 {\n    let _ = x.unwrap();\n    x.expect(\"reason\")\n}\n#[allow(warnings)]\nfn g() {}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_BROAD_ALLOW) == 2
+    assert count_rule(findings, RULE_UNWRAP_PROD) == 0
+    assert count_rule(findings, RULE_EXPECT_PROD) == 0
+
+    let allow_self = "#![allow(R021)]\n#![allow(warnings)]\nfn f() {}\n"
+    let (f_self, _) = lint_bytes(allow_self, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(f_self, RULE_BROAD_ALLOW) == 0
+
+    let deny_warn = "#![deny(warnings)]\nfn f(x: Option<u32>) -> u32 { x.expect(\"reason\") }\nfn g() { unreachable!(); }\n"
+    let (f_dw, _) = lint_bytes(deny_warn, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(f_dw, RULE_BROAD_ALLOW) == 0
+    assert count_rule(f_dw, RULE_EXPECT_PROD) == 0
+    assert count_rule(f_dw, RULE_UNREACHABLE_PROD) == 0
+}
+
+test "R022 missing panic reason on should_panic" {
+    let src = "#[test]\n#[should_panic]\nfn a() {}\n#[test]\n#[should_panic()]\nfn b() {}\n#[test]\n#[should_panic(expected = \"boom\")]\nfn c() {}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_MISSING_PANIC_REASON) == 2
+}
+
+test "R023 hardcoded path detection vs relative and URL strings" {
+    let src = "fn paths() {\n    let _a = \"C:\\\\Users\\\\alice\\\\a.txt\";\n    let _b = r\"C:\\Users\\alice\\a.txt\";\n    let _c = \"D:/data/file.bin\";\n    let _d = \"/Users/alice/app.toml\";\n    let _e = \"/home/alice/.config\";\n    let _ok1 = \"src/lib.rs\";\n    let _ok2 = \"https://example.com/home/a\";\n    let _ok3 = \"/api/v1/users\";\n    let _ok4 = \"/users/:id\";\n    let _ok5 = \"a:\\n\";\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_HARDCODED_PATH) == 5
+}
+
+test "R024 todo comments in comments and comment-only files" {
+    let src = "// TODO: fix this\n/* FIXME */\n// HACK - workaround\n// todo: lower\nfn clean() {\n    let _s = \"// TODO inside string\";\n    /// Todo struct item\n    /// Avoid any hack\n    let _x = 1;\n}\n"
+    let (findings, _) = lint_bytes(src, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(findings, RULE_TODO_COMMENT) == 4
+
+    let comment_only = "// TODO: empty file\n"
+    let (f_only, _) = lint_bytes(comment_only, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(f_only, RULE_TODO_COMMENT) == 1
+
+    let allowed = "#![allow(R024)]\n// TODO: suppressed\nfn ok() {}\n"
+    let (f_allow, _) = lint_bytes(allowed, false, false, DEFAULT_RULES_MASK)
+    assert count_rule(f_allow, RULE_TODO_COMMENT) == 0
 }
 
 test "false positive immunity for strings, nested comments, lifetimes, and allow attributes" {
@@ -239,15 +391,17 @@ test "fuzz lexer and parser never trap on arbitrary bytes" (seed: u64, mut rando
 }
 
 test "fuzz structured Rust token soup never traps" (seed: u64, mut random: std.Tape) {
-    let frags: [str; 16] = [
+    let frags: [str; 24] = [
         "fn ", "unsafe ", "{ ", "} ", "( ", ") ", "dbg!(", ".unwrap()",
         "return ", ";\n", "// SAFETY: ok\n", "/* /* nested */ */", "r#\"raw\"#",
         "'a ", "== true ", "!!",
+        "panic!(\"e\"); ", ".expect(\"\") ", "while true { } ", "(x) ",
+        "use m::*; ", "#[allow(warnings)] ", "#[should_panic] ", "// TODO: x\n",
     ]
     let s = std.bytes.Bytes.with_capacity(256)
     let steps = random.pick(40)
     for _ in 0u64..steps {
-        let idx = random.pick(16)
+        let idx = random.pick(24)
         s.push_str(frags[idx])
     }
     let (findings, _) = lint_bytes(s.view_of(), true, false, ALL_RULES_MASK)

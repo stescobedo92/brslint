@@ -21,6 +21,9 @@ pub const NK_PAREN: u8 = 15u8
 pub const NK_LITERAL: u8 = 16u8
 pub const NK_EXPR_STMT: u8 = 17u8
 pub const NK_PATH_OR_ATOM: u8 = 18u8
+pub const NK_WHILE: u8 = 19u8
+pub const NK_USE: u8 = 20u8
+pub const NK_ATTR: u8 = 21u8
 
 // Node bitflags (`AstNode.flags: u16`)
 pub const NF_UNSAFE: u16 = 1u16
@@ -36,6 +39,8 @@ pub const NF_SINGLE_ARG: u16 = 512u16
 pub const NF_PURE_PLACE: u16 = 1024u16
 pub const NF_IS_SIMPLE_EXPR: u16 = 2048u16
 pub const NF_IS_REF_EXPR: u16 = 4096u16
+pub const NF_IS_TUPLE: u16 = 8192u16
+pub const NF_UNWRAPPABLE_PAREN: u16 = 16384u16
 
 // Literal subkinds (`AstNode.extra` for `NK_LITERAL`)
 pub const LIT_PRIMITIVE: u32 = 0u32
@@ -46,6 +51,15 @@ pub const LIT_BOOL_FALSE: u32 = 2u32
 pub const TY_STRUCT: u32 = 0u32
 pub const TY_ENUM: u32 = 1u32
 pub const TY_TRAIT: u32 = 2u32
+
+// Use decl subkinds (`AstNode.extra` for `NK_USE`)
+pub const USE_NORMAL: u32 = 0u32
+pub const USE_WILDCARD: u32 = 1u32
+pub const USE_SUPER_WILDCARD: u32 = 2u32
+
+// Flagged attribute subkinds (`AstNode.extra` for `NK_ATTR`)
+pub const ATTR_BROAD_ALLOW: u32 = 1u32
+pub const ATTR_MISSING_PANIC_REASON: u32 = 2u32
 
 @derive(Copy)
 pub struct AstNode {
